@@ -40,7 +40,36 @@ struct ThemePalette {
                 chartTop: Color(red: 0.09, green: 0.49, blue: 0.80).opacity(0.30),
                 chartBottom: Color(red: 0.09, green: 0.49, blue: 0.80).opacity(0.02)
             )
-        case .all, .chatgpt:
+        case .all:
+            if isDark {
+                return ThemePalette(
+                    accent: Color(red: 0.655, green: 0.545, blue: 0.980),
+                    emptyCell: Color.white.opacity(0.08),
+                    levelColors: [
+                        Color(red: 0.24, green: 0.18, blue: 0.39),
+                        Color(red: 0.36, green: 0.25, blue: 0.62),
+                        Color(red: 0.52, green: 0.36, blue: 0.86),
+                        Color(red: 0.68, green: 0.55, blue: 0.98),
+                        Color(red: 0.84, green: 0.77, blue: 1.00)
+                    ],
+                    chartTop: Color(red: 0.655, green: 0.545, blue: 0.980).opacity(0.42),
+                    chartBottom: Color(red: 0.655, green: 0.545, blue: 0.980).opacity(0.02)
+                )
+            }
+            return ThemePalette(
+                accent: Color(red: 0.486, green: 0.227, blue: 0.929),
+                emptyCell: Color.black.opacity(0.055),
+                levelColors: [
+                    Color(red: 0.93, green: 0.90, blue: 0.99),
+                    Color(red: 0.80, green: 0.72, blue: 0.98),
+                    Color(red: 0.64, green: 0.46, blue: 0.96),
+                    Color(red: 0.49, green: 0.23, blue: 0.93),
+                    Color(red: 0.32, green: 0.12, blue: 0.64)
+                ],
+                chartTop: Color(red: 0.486, green: 0.227, blue: 0.929).opacity(0.30),
+                chartBottom: Color(red: 0.486, green: 0.227, blue: 0.929).opacity(0.02)
+            )
+        case .chatgpt:
             if isDark {
                 return ThemePalette(
                     accent: Color(red: 0.98, green: 0.52, blue: 0.25),
@@ -167,7 +196,7 @@ private struct AmbientBackdrop: View {
         case .chatgpt:
             return Color(red: 0.98, green: 0.56, blue: 0.28).opacity(opacity)
         case .all:
-            return Color(red: 0.98, green: 0.56, blue: 0.30).opacity(opacity * 0.9)
+            return Color(red: 0.55, green: 0.32, blue: 0.96).opacity(opacity)
         }
     }
 
@@ -179,7 +208,7 @@ private struct AmbientBackdrop: View {
         case .chatgpt:
             return Color(red: 0.95, green: 0.72, blue: 0.38).opacity(opacity)
         case .all:
-            return Color(red: 0.28, green: 0.68, blue: 0.98).opacity(opacity)
+            return Color(red: 0.40, green: 0.52, blue: 0.98).opacity(opacity)
         }
     }
 }
