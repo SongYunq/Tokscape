@@ -1,7 +1,42 @@
+# SwiftPM & Build Outputs
 .build/
 build/
 .swiftpm/
-.DS_Store
+*.app/
+*.dmg
+*.pkg
+
+# Xcode & IDE
+DerivedData/
+*.xcodeproj/project.xcworkspace/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
 *.xcuserdata
 xcuserdata/
-DerivedData/
+*.xccheckout
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+.vscode/
+.idea/
+
+# macOS System Files
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+
+# Local Cache / DB / Env / Secrets
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+auth.json
