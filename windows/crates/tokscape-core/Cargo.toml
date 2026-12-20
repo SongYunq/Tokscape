@@ -1,0 +1,18 @@
+[package]
+name = "tokscape-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[features]
+default = ["bundled-sqlite"]
+# 默认静态编译内嵌 SQLite；macOS 交叉检查 Windows MSVC 目标时可通过 --no-default-features 跳过 C 编译
+bundled-sqlite = ["rusqlite/bundled"]
+
+[dependencies]
+rusqlite = { workspace = true }
+rayon = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+ureq = { workspace = true }

@@ -40,3 +40,11 @@ xcuserdata/
 .env
 .env.*
 auth.json
+
+# Rust & Windows Build Outputs
+target/
+*.exe
+*.pdb
+*.lib
+*.exp
+*.msi
