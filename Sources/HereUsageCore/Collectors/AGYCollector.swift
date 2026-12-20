@@ -35,7 +35,7 @@ public struct AGYCollector: Sendable {
         let discovered = discoverTranscriptFiles()
         if discovered.isEmpty {
             await cache.pruneAGYEntries(keeping: [])
-            let note = "未在本地找到 AGY 会话日志"
+            let note = "未在本地找到 Antigravity 会话日志"
             let empty = ProviderSnapshot.empty(source: .agy, statusNote: note)
             await cache.saveSnapshot(empty)
             return empty

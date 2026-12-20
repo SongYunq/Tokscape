@@ -304,7 +304,7 @@ struct HeatmapCanvasView: View {
         let cellCenterX = metrics.originX + CGFloat(cell.col) * metrics.step + metrics.cellSize * 0.5
         let cellTopY = metrics.originY + CGFloat(cell.row) * metrics.step
 
-        let estHalfW: CGFloat = source == .all ? 96 : 80
+        let estHalfW: CGFloat = source == .all ? 126 : 80
         let estH: CGFloat = source == .all ? 88 : 56
 
         let clampedX = min(max(cellCenterX, estHalfW + 8), bounds.width - estHalfW - 8)
@@ -350,7 +350,7 @@ private struct HeatmapTooltipView: View {
                             Circle()
                                 .fill(Color(red: 0.90, green: 0.39, blue: 0.12))
                                 .frame(width: 6, height: 6)
-                            Text("GPT \(UsageFormatters.formatCompactTokens(cell.chatgptTokens))")
+                            Text("ChatGPT \(UsageFormatters.formatCompactTokens(cell.chatgptTokens))")
                                 .font(.system(size: 10.5))
                                 .monospacedDigit()
                                 .foregroundStyle(.secondary)
@@ -359,7 +359,7 @@ private struct HeatmapTooltipView: View {
                             Circle()
                                 .fill(Color(red: 0.09, green: 0.52, blue: 0.86))
                                 .frame(width: 6, height: 6)
-                            Text("AGY \(UsageFormatters.formatCompactTokens(cell.agyTokens))")
+                            Text("Antigravity \(UsageFormatters.formatCompactTokens(cell.agyTokens))")
                                 .font(.system(size: 10.5))
                                 .monospacedDigit()
                                 .foregroundStyle(.secondary)

@@ -87,7 +87,7 @@ struct HeaderBarView: View {
                     .disabled(viewModel.isRefreshing)
                     .glassEffect(.regular.interactive(), in: .circle)
                     .glassEffectID("refreshButton", in: headerGlassNS)
-                    .help("刷新本地 AGY 与云端 ChatGPT 数据 (⌘R)")
+                    .help("刷新本地 Antigravity 与云端 ChatGPT 数据 (⌘R)")
                 }
             }
         }
@@ -96,7 +96,7 @@ struct HeaderBarView: View {
 
     private var subtitleText: String {
         if viewModel.isRefreshing && !viewModel.hasLoadedOnce {
-            return "正在同步 AGY 与 ChatGPT 用量..."
+            return "正在同步 Antigravity 与 ChatGPT 用量..."
         }
         if viewModel.isRefreshing {
             return "正在增量刷新..."

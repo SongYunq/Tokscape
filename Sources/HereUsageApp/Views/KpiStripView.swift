@@ -28,7 +28,7 @@ struct KpiStripView: View {
             KpiMetricCell(
                 value: UsageFormatters.formatDuration(seconds: snapshot.longestRunningTurnSec),
                 label: "最长任务用时",
-                tooltip: "总计 \(snapshot.longestRunningTurnSec) 秒（AGY 剔除 >10 分钟休眠间隔）",
+                tooltip: "总计 \(snapshot.longestRunningTurnSec) 秒（Antigravity 剔除 >10 分钟休眠间隔）",
                 accent: nil
             )
 

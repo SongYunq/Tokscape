@@ -40,7 +40,7 @@ struct BreakdownBarView: View {
                     )
                     legendDot(
                         color: Color(red: 0.09, green: 0.52, blue: 0.86),
-                        title: "AGY",
+                        title: "Antigravity",
                         value: "\(UsageFormatters.formatCompactTokens(dashboard.agy.lifetimeTokens)) · \(UsageFormatters.formatPercentage(agyRatio))"
                     )
                 }

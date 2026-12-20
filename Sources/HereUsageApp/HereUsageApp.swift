@@ -41,7 +41,7 @@ struct HereUsageApp: App {
                 }
                 .keyboardShortcut("1", modifiers: .command)
 
-                Button("AGY") {
+                Button("Antigravity") {
                     viewModel.selectSource(.agy)
                 }
                 .keyboardShortcut("2", modifiers: .command)

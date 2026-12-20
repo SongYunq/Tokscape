@@ -12,7 +12,7 @@ public enum UsageSource: String, Codable, Sendable, CaseIterable, Identifiable {
         case .all:
             return "全部合并"
         case .agy:
-            return "AGY"
+            return "Antigravity"
         case .chatgpt:
             return "ChatGPT"
         }

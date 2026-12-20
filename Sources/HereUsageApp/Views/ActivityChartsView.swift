@@ -31,7 +31,7 @@ struct WeeklyBarChartView: View {
                         .contentTransition(.numericText())
 
                     if source == .all {
-                        Text("GPT \(UsageFormatters.formatCompactTokens(bucket.chatgptTokens))  ·  AGY \(UsageFormatters.formatCompactTokens(bucket.agyTokens))")
+                        Text("ChatGPT \(UsageFormatters.formatCompactTokens(bucket.chatgptTokens))  ·  Antigravity \(UsageFormatters.formatCompactTokens(bucket.agyTokens))")
                             .font(.system(size: 11.5))
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
@@ -138,7 +138,7 @@ struct CumulativeAreaChartView: View {
                         .contentTransition(.numericText())
 
                     if source == .all {
-                        Text("GPT \(UsageFormatters.formatCompactTokens(bucket.chatgptTokens))  ·  AGY \(UsageFormatters.formatCompactTokens(bucket.agyTokens))")
+                        Text("ChatGPT \(UsageFormatters.formatCompactTokens(bucket.chatgptTokens))  ·  Antigravity \(UsageFormatters.formatCompactTokens(bucket.agyTokens))")
                             .font(.system(size: 11.5))
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
