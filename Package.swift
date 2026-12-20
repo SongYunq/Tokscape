@@ -2,34 +2,34 @@
 import PackageDescription
 
 let package = Package(
-    name: "HereUsage",
+    name: "Tokscape",
     platforms: [
         .macOS(.v26)
     ],
     products: [
         .library(
-            name: "HereUsageCore",
-            targets: ["HereUsageCore"]
+            name: "TokscapeCore",
+            targets: ["TokscapeCore"]
         ),
         .executable(
-            name: "HereUsage",
-            targets: ["HereUsageApp"]
+            name: "Tokscape",
+            targets: ["TokscapeApp"]
         )
     ],
     targets: [
         .target(
-            name: "HereUsageCore",
+            name: "TokscapeCore",
             linkerSettings: [
                 .linkedLibrary("sqlite3")
             ]
         ),
         .executableTarget(
-            name: "HereUsageApp",
-            dependencies: ["HereUsageCore"]
+            name: "TokscapeApp",
+            dependencies: ["TokscapeCore"]
         ),
         .testTarget(
-            name: "HereUsageCoreTests",
-            dependencies: ["HereUsageCore"]
+            name: "TokscapeCoreTests",
+            dependencies: ["TokscapeCore"]
         )
     ]
 )

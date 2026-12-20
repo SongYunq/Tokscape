@@ -1,5 +1,5 @@
 import SwiftUI
-import HereUsageCore
+import TokscapeCore
 
 struct BreakdownBarView: View {
     let source: UsageSource

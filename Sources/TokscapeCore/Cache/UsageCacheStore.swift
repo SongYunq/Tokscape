@@ -79,7 +79,7 @@ public actor UsageCacheStore {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
         return appSupport
-            .appendingPathComponent("HereUsage", isDirectory: true)
+            .appendingPathComponent("Tokscape", isDirectory: true)
             .appendingPathComponent("cache.sqlite", isDirectory: false)
     }
 

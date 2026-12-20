@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 import SwiftUI
-import HereUsageCore
+import TokscapeCore
 
 @MainActor
 @Observable

@@ -1,5 +1,5 @@
 import SwiftUI
-import HereUsageCore
+import TokscapeCore
 
 private struct HeatmapCellData: Equatable {
     let col: Int

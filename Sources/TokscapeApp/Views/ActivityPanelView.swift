@@ -1,5 +1,5 @@
 import SwiftUI
-import HereUsageCore
+import TokscapeCore
 
 struct ActivityPanelView: View {
     @Bindable var viewModel: UsageViewModel

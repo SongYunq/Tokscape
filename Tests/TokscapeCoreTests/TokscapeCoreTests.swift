@@ -1,8 +1,8 @@
 import Foundation
 import XCTest
-@testable import HereUsageCore
+@testable import TokscapeCore
 
-final class HereUsageCoreTests: XCTestCase {
+final class TokscapeCoreTests: XCTestCase {
     private let shanghaiTZ = TimeZone(identifier: "Asia/Shanghai")!
 
     func testCompactTokenAndDurationFormatting() {
@@ -144,7 +144,7 @@ final class HereUsageCoreTests: XCTestCase {
 
     func testSQLiteIncrementalCacheAndPrune() async throws {
         let tempRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("hereusage-test-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("tokscape-test-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempRoot) }
 
         let dbURL = tempRoot.appendingPathComponent("cache.sqlite")

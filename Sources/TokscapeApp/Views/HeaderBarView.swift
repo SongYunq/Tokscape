@@ -1,5 +1,5 @@
 import SwiftUI
-import HereUsageCore
+import TokscapeCore
 
 struct HeaderBarView: View {
     @Bindable var viewModel: UsageViewModel
@@ -11,7 +11,7 @@ struct HeaderBarView: View {
             // Left: brand title & live sync subtitle
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 8) {
-                    Text("HereUsage")
+                    Text("Tokscape")
                         .font(.system(size: 20, weight: .semibold, design: .rounded))
                         .foregroundStyle(.primary)
 

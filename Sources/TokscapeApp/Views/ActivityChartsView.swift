@@ -1,6 +1,6 @@
 import Charts
 import SwiftUI
-import HereUsageCore
+import TokscapeCore
 
 struct WeeklyBarChartView: View {
     let weeklyBuckets: [WeeklyBucket]

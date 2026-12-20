@@ -1,8 +1,8 @@
 import AppKit
 import SwiftUI
-import HereUsageCore
+import TokscapeCore
 
-final class HereUsageAppDelegate: NSObject, NSApplicationDelegate {
+final class TokscapeAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
@@ -14,12 +14,12 @@ final class HereUsageAppDelegate: NSObject, NSApplicationDelegate {
 }
 
 @main
-struct HereUsageApp: App {
-    @NSApplicationDelegateAdaptor(HereUsageAppDelegate.self) private var appDelegate
+struct TokscapeApp: App {
+    @NSApplicationDelegateAdaptor(TokscapeAppDelegate.self) private var appDelegate
     @State private var viewModel = UsageViewModel()
 
     var body: some Scene {
-        WindowGroup("HereUsage") {
+        WindowGroup("Tokscape") {
             ContentView(viewModel: viewModel)
                 .frame(minWidth: 840, minHeight: 560)
         }
