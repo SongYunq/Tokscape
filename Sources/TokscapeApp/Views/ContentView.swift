@@ -169,20 +169,22 @@ private struct AmbientBackdrop: View {
                 )
             }
 
-            // Subtle luminous halos behind glass cards for crisp Liquid Glass refraction
-            Circle()
-                .fill(primaryHaloColor)
-                .frame(width: 440, height: 440)
-                .blur(radius: 95)
-                .offset(x: -260, y: -210)
-                .allowsHitTesting(false)
+            // Soft radial gradients replicate luminous halos behind Liquid Glass without expensive offscreen blur passes.
+            RadialGradient(
+                colors: [primaryHaloColor, primaryHaloColor.opacity(0)],
+                center: UnitPoint(x: 0.22, y: 0.16),
+                startRadius: 20,
+                endRadius: 340
+            )
+            .allowsHitTesting(false)
 
-            Circle()
-                .fill(secondaryHaloColor)
-                .frame(width: 420, height: 420)
-                .blur(radius: 105)
-                .offset(x: 290, y: 190)
-                .allowsHitTesting(false)
+            RadialGradient(
+                colors: [secondaryHaloColor, secondaryHaloColor.opacity(0)],
+                center: UnitPoint(x: 0.80, y: 0.82),
+                startRadius: 20,
+                endRadius: 360
+            )
+            .allowsHitTesting(false)
         }
         .ignoresSafeArea()
         .animation(.easeInOut(duration: 0.45), value: source)

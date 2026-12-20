@@ -122,16 +122,12 @@ struct HeatmapCanvasView: View {
     let palette: ThemePalette
 
     @State private var hoveredIndex: Int?
-    @State private var containerSize: CGSize = .zero
-
-    private var grid: HeatmapGridModel {
-        HeatmapGridModel.build(from: dailyBuckets)
-    }
+    @State private var gridModel = HeatmapGridModel(cells: [], monthLabels: [])
 
     private var labelHeight: CGFloat { 26 }
 
     var body: some View {
-        let model = grid
+        let model = gridModel
         VStack(spacing: 14) {
             GeometryReader { geo in
                 let metrics = layoutMetrics(for: geo.size)
@@ -209,12 +205,6 @@ struct HeatmapCanvasView: View {
                         }
                     }
                 }
-                .onAppear {
-                    containerSize = geo.size
-                }
-                .onChange(of: geo.size) { _, newSize in
-                    containerSize = newSize
-                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
@@ -236,6 +226,18 @@ struct HeatmapCanvasView: View {
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
             }
+        }
+        .onAppear {
+            gridModel = HeatmapGridModel.build(from: dailyBuckets)
+        }
+        .onChange(of: dailyBuckets) { _, newBuckets in
+            gridModel = HeatmapGridModel.build(from: newBuckets)
+            if let hoveredIndex, hoveredIndex >= gridModel.cells.count {
+                self.hoveredIndex = nil
+            }
+        }
+        .onChange(of: source) { _, _ in
+            hoveredIndex = nil
         }
     }
 

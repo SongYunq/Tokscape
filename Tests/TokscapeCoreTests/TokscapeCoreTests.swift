@@ -184,4 +184,44 @@ final class TokscapeCoreTests: XCTestCase {
         let entries = await cache.loadAGYFileEntries()
         XCTAssertTrue(entries.isEmpty)
     }
+
+    func testTotallyDisplayNameAndChartSeriesHelper() {
+        XCTAssertEqual(UsageSource.all.displayName, "Totally")
+        XCTAssertEqual(UsageSource.agy.displayName, "Antigravity")
+        XCTAssertEqual(UsageSource.chatgpt.displayName, "ChatGPT")
+
+        // Empty axis safety
+        let emptyScale = ChartSeriesHelper.niceYAxis(maxValue: 0)
+        XCTAssertEqual(emptyScale.maxValue, 1.0)
+        XCTAssertEqual(emptyScale.ticks, [0])
+
+        // Nice Y axis intervals
+        let scale1 = ChartSeriesHelper.niceYAxis(maxValue: 3_825_718_014)
+        XCTAssertGreaterThanOrEqual(scale1.maxValue, 3_825_718_014)
+        XCTAssertEqual(scale1.ticks.first, 0)
+        XCTAssertEqual(Double(scale1.ticks.last ?? 0), scale1.maxValue)
+        XCTAssertTrue((3...6).contains(scale1.ticks.count))
+
+        // Calendar densification fills missing gap days as flat plateaus and clamps monotonicity
+        let sparse = [
+            DailyBucket(date: "2026-12-01", tokens: 100, agyTokens: 60, chatgptTokens: 40),
+            DailyBucket(date: "2026-12-04", tokens: 250, agyTokens: 150, chatgptTokens: 100),
+            DailyBucket(date: "2026-12-05", tokens: 200, agyTokens: 120, chatgptTokens: 80) // noisy dip clamped
+        ]
+        let dense = ChartSeriesHelper.densifyCumulative(sparse)
+        XCTAssertEqual(dense.count, 5)
+        XCTAssertEqual(dense.map(\.date), ["2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04", "2026-12-05"])
+        XCTAssertEqual(dense.map(\.tokens), [100, 100, 100, 250, 250])
+
+        // Fixed-length normalized resampling preserves [0, 1] bounds and monotonicity
+        let samples = ChartSeriesHelper.sampleNormalized(dense, maxValue: 500, count: 160)
+        XCTAssertEqual(samples.count, 160)
+        XCTAssertEqual(samples.first ?? -1, 0.2, accuracy: 1e-9)
+        XCTAssertEqual(samples.last ?? -1, 0.5, accuracy: 1e-9)
+        for i in 1..<samples.count {
+            XCTAssertGreaterThanOrEqual(samples[i], samples[i - 1])
+            XCTAssertGreaterThanOrEqual(samples[i], 0.0)
+            XCTAssertLessThanOrEqual(samples[i], 1.0)
+        }
+    }
 }
