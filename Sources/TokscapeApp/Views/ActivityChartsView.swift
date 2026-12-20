@@ -123,11 +123,11 @@ private enum MonotoneSplineBuilder {
 
 struct WeeklyBarChartView: View {
     let weeklyBuckets: [WeeklyBucket]
+    let yScale: NiceYAxisScale
     let source: UsageSource
     let palette: ThemePalette
 
     @State private var hoveredIndex: Int?
-    @State private var yScale = ChartSeriesHelper.niceYAxis(maxValue: 0)
 
     private let leftAxisWidth: CGFloat = 54
     private let bottomAxisHeight: CGFloat = 24
@@ -142,7 +142,15 @@ struct WeeklyBarChartView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let resolvedScale: NiceYAxisScale = yScale.maxValue > 1
+            ? yScale
+            : ChartSeriesHelper.niceYAxis(maxValue: weeklyBuckets.map(\.tokens).max() ?? 0)
+        let currentTicks = resolvedScale.ticks
+        let currentMaxVal = resolvedScale.maxValue
+        let buckets = weeklyBuckets
+        let currentHovered = hoveredIndex
+
+        return VStack(alignment: .leading, spacing: 12) {
             if let bucket = activeBucket {
                 HStack(spacing: 12) {
                     Text(DateKeyHelper.formatWeekRange(startDate: bucket.startDate))
@@ -167,7 +175,7 @@ struct WeeklyBarChartView: View {
                 .glassEffect(.regular, in: .capsule)
             }
 
-            if weeklyBuckets.isEmpty {
+            if buckets.isEmpty {
                 Text("暂无每周活动数据")
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
@@ -175,14 +183,14 @@ struct WeeklyBarChartView: View {
             } else {
                 GeometryReader { geo in
                     let plot = plotRect(for: geo.size)
-                    let count = weeklyBuckets.count
+                    let count = buckets.count
                     let slotWidth = plot.width / CGFloat(max(1, count))
                     let barWidth = max(3, min(32, slotWidth * 0.68))
 
                     Canvas { context, _ in
                         // Y-axis grid lines & labels
-                        for tick in yScale.ticks {
-                            let ratio = yScale.maxValue > 0 ? CGFloat(Double(tick) / yScale.maxValue) : 0
+                        for tick in currentTicks {
+                            let ratio = currentMaxVal > 0 ? CGFloat(Double(tick) / currentMaxVal) : 0
                             let y = plot.maxY - ratio * plot.height
 
                             var gridPath = Path()
@@ -204,11 +212,10 @@ struct WeeklyBarChartView: View {
 
                         // Gradient rounded bars
                         let barGradient = Gradient(colors: [palette.accent, palette.accent.opacity(0.60)])
-                        let maxVal = yScale.maxValue
 
                         for i in 0..<count {
-                            let bucket = weeklyBuckets[i]
-                            let norm = maxVal > 0 ? min(1.0, max(0.0, Double(bucket.tokens) / maxVal)) : 0
+                            let bucket = buckets[i]
+                            let norm = currentMaxVal > 0 ? min(1.0, max(0.0, Double(bucket.tokens) / currentMaxVal)) : 0
                             let barH = max(bucket.tokens > 0 ? 2 : 0, CGFloat(norm) * plot.height)
                             let centerX = plot.minX + (CGFloat(i) + 0.5) * slotWidth
                             let rect = CGRect(
@@ -220,7 +227,7 @@ struct WeeklyBarChartView: View {
                             let radius = min(5, barWidth * 0.35, barH * 0.5)
                             let path = Path(roundedRect: rect, cornerRadius: radius, style: .continuous)
 
-                            let isHighlighted = hoveredIndex == nil || hoveredIndex == i
+                            let isHighlighted = currentHovered == nil || currentHovered == i
                             context.opacity = isHighlighted ? 1.0 : 0.32
                             context.fill(
                                 path,
@@ -238,7 +245,7 @@ struct WeeklyBarChartView: View {
                         for idx in ticks {
                             let centerX = plot.minX + (CGFloat(idx) + 0.5) * slotWidth
                             let label = context.resolve(
-                                Text(DateKeyHelper.formatShortDate(weeklyBuckets[idx].startDate))
+                                Text(DateKeyHelper.formatShortDate(buckets[idx].startDate))
                                     .font(.system(size: 10.5))
                                     .foregroundStyle(.secondary)
                             )
@@ -246,7 +253,6 @@ struct WeeklyBarChartView: View {
                             context.draw(label, at: CGPoint(x: centerX, y: plot.maxY + 13), anchor: anchor)
                         }
                     }
-                    .animation(.easeOut(duration: 0.2), value: source)
                     .contentShape(.rect)
                     .onContinuousHover { phase in
                         switch phase {
@@ -265,23 +271,14 @@ struct WeeklyBarChartView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .onAppear {
-            recomputeScale()
-        }
-        .onChange(of: weeklyBuckets) { _, _ in
-            recomputeScale()
-            if let hoveredIndex, hoveredIndex >= weeklyBuckets.count {
+        .onChange(of: weeklyBuckets.count) { _, newCount in
+            if let hoveredIndex, hoveredIndex >= newCount {
                 self.hoveredIndex = nil
             }
         }
         .onChange(of: source) { _, _ in
             hoveredIndex = nil
         }
-    }
-
-    private func recomputeScale() {
-        let maxVal = weeklyBuckets.map(\.tokens).max() ?? 0
-        yScale = ChartSeriesHelper.niceYAxis(maxValue: maxVal)
     }
 
     private func plotRect(for size: CGSize) -> CGRect {
@@ -303,13 +300,12 @@ struct WeeklyBarChartView: View {
 // MARK: - Cumulative Area Chart (Single GPU Canvas + Monotone Cubic Spline)
 
 struct CumulativeAreaChartView: View {
-    let cumulativeBuckets: [DailyBucket]
+    let denseDays: [DailyBucket]
+    let yScale: NiceYAxisScale
+    let normalizedSamples: [Double]
     let source: UsageSource
     let palette: ThemePalette
 
-    @State private var denseDays: [DailyBucket] = []
-    @State private var yScale = ChartSeriesHelper.niceYAxis(maxValue: 0)
-    @State private var targetSamples = AnimatableCurveSeries.zero
     @State private var hoveredIndex: Int?
 
     private let leftAxisWidth: CGFloat = 54
@@ -325,7 +321,9 @@ struct CumulativeAreaChartView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let targetSeries = AnimatableCurveSeries(values: normalizedSamples)
+
+        return VStack(alignment: .leading, spacing: 12) {
             if let bucket = activeBucket {
                 HStack(spacing: 12) {
                     Text(DateKeyHelper.formatDisplayDate(bucket.date))
@@ -366,7 +364,7 @@ struct CumulativeAreaChartView: View {
                     let hoverInfo = currentHoverPoint(plot: plot)
 
                     CumulativeCanvasSurface(
-                        series: targetSamples,
+                        series: targetSeries,
                         yTicks: yScale.ticks,
                         yMaxValue: yScale.maxValue,
                         xTicks: xTicks,
@@ -377,10 +375,13 @@ struct CumulativeAreaChartView: View {
                         topPadding: topPadding,
                         rightPadding: rightPadding
                     )
-                    // Explicitly use easeOut (never underdamped spring) so interpolation t stays in [0, 1]
-                    // and any blend of two monotone curves remains strictly monotone.
-                    .animation(.easeOut(duration: 0.26), value: targetSamples)
-                    .animation(.easeOut(duration: 0.24), value: source)
+                    // Clamp any inherited parent spring animation to easeOut so t stays in [0, 1]
+                    // and blended monotone curves never overshoot or dip.
+                    .transaction { tx in
+                        if tx.animation != nil {
+                            tx.animation = .easeOut(duration: 0.26)
+                        }
+                    }
                     .contentShape(.rect)
                     .onContinuousHover { phase in
                         switch phase {
@@ -399,32 +400,13 @@ struct CumulativeAreaChartView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .onAppear {
-            rebuildSeries(from: cumulativeBuckets)
-        }
-        .onChange(of: cumulativeBuckets) { _, newValue in
-            rebuildSeries(from: newValue)
+        .onChange(of: denseDays.count) { _, newCount in
+            if let hoveredIndex, hoveredIndex >= newCount {
+                self.hoveredIndex = nil
+            }
         }
         .onChange(of: source) { _, _ in
             hoveredIndex = nil
-        }
-    }
-
-    private func rebuildSeries(from buckets: [DailyBucket]) {
-        let dense = ChartSeriesHelper.densifyCumulative(buckets)
-        let maxVal = dense.last?.tokens ?? 0
-        let scale = ChartSeriesHelper.niceYAxis(maxValue: maxVal)
-        let samples = ChartSeriesHelper.sampleNormalized(
-            dense,
-            maxValue: scale.maxValue,
-            count: AnimatableCurveSeries.sampleCount
-        )
-
-        denseDays = dense
-        yScale = scale
-        targetSamples = AnimatableCurveSeries(values: samples)
-        if let hoveredIndex, hoveredIndex >= dense.count {
-            self.hoveredIndex = nil
         }
     }
 

@@ -1,7 +1,7 @@
 import SwiftUI
 import TokscapeCore
 
-private struct HeatmapCellData: Equatable {
+struct HeatmapCellData: Equatable {
     let col: Int
     let row: Int
     let date: String
@@ -12,14 +12,15 @@ private struct HeatmapCellData: Equatable {
     let isFuture: Bool
 }
 
-private struct MonthLabelData: Equatable {
+struct MonthLabelData: Equatable {
     let col: Int
     let text: String
 }
 
-private struct HeatmapGridModel {
+struct HeatmapGridModel: Equatable {
     static let columns = 53
     static let rows = 7
+    static let empty = HeatmapGridModel(cells: [], monthLabels: [])
 
     let cells: [HeatmapCellData]
     let monthLabels: [MonthLabelData]
@@ -117,12 +118,11 @@ private struct HeatmapGridModel {
 }
 
 struct HeatmapCanvasView: View {
-    let dailyBuckets: [DailyBucket]
+    let gridModel: HeatmapGridModel
     let source: UsageSource
     let palette: ThemePalette
 
     @State private var hoveredIndex: Int?
-    @State private var gridModel = HeatmapGridModel(cells: [], monthLabels: [])
 
     private var labelHeight: CGFloat { 26 }
 
@@ -227,17 +227,13 @@ struct HeatmapCanvasView: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .onAppear {
-            gridModel = HeatmapGridModel.build(from: dailyBuckets)
-        }
-        .onChange(of: dailyBuckets) { _, newBuckets in
-            gridModel = HeatmapGridModel.build(from: newBuckets)
-            if let hoveredIndex, hoveredIndex >= gridModel.cells.count {
-                self.hoveredIndex = nil
-            }
-        }
         .onChange(of: source) { _, _ in
             hoveredIndex = nil
+        }
+        .onChange(of: gridModel.cells.count) { _, newCount in
+            if let hoveredIndex, hoveredIndex >= newCount {
+                self.hoveredIndex = nil
+            }
         }
     }
 

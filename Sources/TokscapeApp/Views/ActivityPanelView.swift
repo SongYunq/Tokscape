@@ -58,11 +58,12 @@ struct ActivityPanelView: View {
             }
 
             // Main visualization area
+            let visuals = viewModel.currentVisuals
             ZStack {
                 switch viewModel.selectedMode {
                 case .daily:
                     HeatmapCanvasView(
-                        dailyBuckets: snapshot.dailyBuckets,
+                        gridModel: visuals.heatmapGrid,
                         source: viewModel.selectedSource,
                         palette: palette
                     )
@@ -71,6 +72,7 @@ struct ActivityPanelView: View {
                 case .weekly:
                     WeeklyBarChartView(
                         weeklyBuckets: snapshot.weeklyBuckets,
+                        yScale: visuals.weeklyYScale,
                         source: viewModel.selectedSource,
                         palette: palette
                     )
@@ -78,7 +80,9 @@ struct ActivityPanelView: View {
 
                 case .cumulative:
                     CumulativeAreaChartView(
-                        cumulativeBuckets: snapshot.cumulativeBuckets,
+                        denseDays: visuals.cumulativeDenseDays,
+                        yScale: visuals.cumulativeYScale,
+                        normalizedSamples: visuals.cumulativeNormalizedSamples,
                         source: viewModel.selectedSource,
                         palette: palette
                     )
