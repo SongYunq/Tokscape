@@ -36,7 +36,7 @@ struct TokscapeApp: App {
 
                 Divider()
 
-                Button("全部合并") {
+                Button("Totally") {
                     viewModel.selectSource(.all)
                 }
                 .keyboardShortcut("1", modifiers: .command)

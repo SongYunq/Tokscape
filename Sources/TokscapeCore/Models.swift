@@ -10,7 +10,7 @@ public enum UsageSource: String, Codable, Sendable, CaseIterable, Identifiable {
     public var displayName: String {
         switch self {
         case .all:
-            return "全部合并"
+            return "Totally"
         case .agy:
             return "Antigravity"
         case .chatgpt:
