@@ -224,4 +224,135 @@ final class TokscapeCoreTests: XCTestCase {
             XCTAssertLessThanOrEqual(samples[i], 1.0)
         }
     }
+
+    func testCodexFastScannerDedupAndForkSafety() {
+        // Simulate a forked session whose first total_token_usage already includes 5,000,000 parent tokens,
+        // followed by a duplicate event with the same cumulative tuple, and a real second turn.
+        let jsonl = """
+        {"timestamp":"2026-12-20T15:50:00.000Z","type":"session_meta","payload":{"id":"fork-1"}}
+        {"timestamp":"2026-12-20T15:55:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":4999000,"cached_input_tokens":4000000,"output_tokens":1000,"total_tokens":5000000},"last_token_usage":{"input_tokens":1200,"cached_input_tokens":800,"output_tokens":300,"total_tokens":1500}}}}
+        {"timestamp":"2026-12-20T15:56:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":4999000,"cached_input_tokens":4000000,"output_tokens":1000,"total_tokens":5000000},"last_token_usage":{"input_tokens":1200,"cached_input_tokens":800,"output_tokens":300,"total_tokens":1500}}}}
+        {"timestamp":"2026-12-20T17:10:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":5001000,"cached_input_tokens":4001000,"output_tokens":1400,"total_tokens":5002400},"last_token_usage":{"input_tokens":2000,"cached_input_tokens":1000,"output_tokens":400,"total_tokens":2400}}}}
+        """
+
+        let summary = CodexTranscriptFastScanner.scan(data: Data(jsonl.utf8), timeZone: shanghaiTZ)
+        // Only unique last_token_usage events are summed (1500 + 2400 = 3900), never 5,000,000 inherited parent history.
+        XCTAssertEqual(summary.totalTokens, 3900)
+        XCTAssertEqual(summary.inputTokens, 3200)
+        XCTAssertEqual(summary.cachedInputTokens, 1800)
+        XCTAssertEqual(summary.outputTokens, 700)
+        // 15:55Z == 23:55+08 (2026-12-20); 17:10Z == 01:10+08 (2026-12-21)
+        XCTAssertEqual(summary.splitDailyTokens["2026-12-20|2026-12-20"], 1500)
+        XCTAssertEqual(summary.splitDailyTokens["2026-12-20|2026-12-21"], 2400)
+    }
+
+    func testChatGPTDualReconciliationPrefersRemoteAndCompensatesLag() {
+        let remote = ProviderSnapshot(
+            source: .chatgpt,
+            lifetimeTokens: 1_000,
+            peakDailyTokens: 600,
+            longestRunningTurnSec: 900,
+            longestStreakDays: 2,
+            currentStreakDays: 2,
+            totalThreads: 10,
+            dailyBuckets: [
+                DailyBucket(date: "2026-12-16", tokens: 600, chatgptTokens: 600), // remote higher (web/cloud)
+                DailyBucket(date: "2026-12-20", tokens: 400, chatgptTokens: 400)  // remote lagging
+            ],
+            weeklyBuckets: [],
+            cumulativeBuckets: [
+                DailyBucket(date: "2026-12-16", tokens: 600, chatgptTokens: 600),
+                DailyBucket(date: "2026-12-20", tokens: 1_000, chatgptTokens: 1_000)
+            ],
+            fetchedAt: Date(timeIntervalSince1970: 1_797_790_000),
+            statsAsOf: "2026-12-20"
+        )
+
+        let local = CodexLocalSummary(
+            splitDailyTokens: [
+                "2026-12-16|2026-12-16": 150, // lower than remote -> must keep remote 600
+                "2026-12-20|2026-12-20": 500, // UTC 12-20 daytime
+                "2026-12-20|2026-12-21": 300  // UTC 12-20 16:00-23:59 == Shanghai 12-21 00:00-07:59
+            ],
+            dailyTokensUTC: [
+                "2026-12-16": 150,
+                "2026-12-20": 800
+            ],
+            sessionCount: 5,
+            totalTokens: 950
+        )
+
+        // Check at 2026-12-21 04:00+08 (localToday = 2026-12-21)
+        let earlyMorning = Date(timeIntervalSince1970: DateKeyHelper.parseRFC3339Seconds("2026-12-21T04:00:00+08:00")!)
+        let r1 = ChatGPTCollector.reconcile(
+            remote: remote,
+            local: local,
+            staleReason: nil,
+            now: earlyMorning,
+            timeZone: shanghaiTZ
+        )
+        // Compensation on 2026-12-20 UTC = 800 - 400 = 400 -> lifetime = 1000 + 400 = 1400
+        XCTAssertEqual(r1.lifetimeTokens, 1_400)
+        XCTAssertEqual(r1.dailyBuckets.first(where: { $0.date == "2026-12-16" })?.tokens, 600) // remote wins
+        XCTAssertEqual(r1.dailyBuckets.first(where: { $0.date == "2026-12-20" })?.tokens, 500) // 800 - 300 shifted
+        XCTAssertEqual(r1.dailyBuckets.first(where: { $0.date == "2026-12-21" })?.tokens, 300) // shifted to localToday
+        XCTAssertEqual(r1.cumulativeBuckets.last?.tokens, 1_400)
+        XCTAssertEqual(r1.dailyBuckets.reduce(0) { $0 + $1.tokens }, 1_400)
+        XCTAssertFalse(r1.isStaleCache)
+        XCTAssertTrue(r1.statusNote?.contains("补齐延迟") ?? false)
+
+        // Re-running with the same immutable `remote` must be strictly idempotent (zero double counting)
+        let r2 = ChatGPTCollector.reconcile(
+            remote: remote,
+            local: local,
+            staleReason: nil,
+            now: earlyMorning,
+            timeZone: shanghaiTZ
+        )
+        XCTAssertEqual(r2.lifetimeTokens, r1.lifetimeTokens)
+        XCTAssertEqual(r2.dailyBuckets, r1.dailyBuckets)
+    }
+
+    func testCodexLocalCollectorIncrementalCacheAndPrune() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tokscape-codex-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let dbURL = tempRoot.appendingPathComponent("cache.sqlite")
+        let sessionDir = tempRoot.appendingPathComponent("sessions/2026/12/20", isDirectory: true)
+        let archivedDir = tempRoot.appendingPathComponent("archived_sessions", isDirectory: true)
+        try FileManager.default.createDirectory(at: sessionDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: archivedDir, withIntermediateDirectories: true)
+
+        let f1 = sessionDir.appendingPathComponent("rollout-1.jsonl")
+        let line1 = "{\"timestamp\":\"2026-12-20T10:00:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":100,\"cached_input_tokens\":20,\"output_tokens\":10,\"total_tokens\":110},\"last_token_usage\":{\"input_tokens\":100,\"cached_input_tokens\":20,\"output_tokens\":10,\"total_tokens\":110}}}}\n"
+        try line1.write(to: f1, atomically: true, encoding: .utf8)
+
+        let f2 = archivedDir.appendingPathComponent("rollout-2.jsonl")
+        let line2 = "{\"timestamp\":\"2026-12-20T11:00:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":200,\"cached_input_tokens\":50,\"output_tokens\":25,\"total_tokens\":225},\"last_token_usage\":{\"input_tokens\":200,\"cached_input_tokens\":50,\"output_tokens\":25,\"total_tokens\":225}}}}\n"
+        try line2.write(to: f2, atomically: true, encoding: .utf8)
+
+        let cache = UsageCacheStore(databaseURL: dbURL)
+        let collector = CodexLocalCollector(codexHomeURL: tempRoot, timeZone: shanghaiTZ)
+
+        let s1 = await collector.collect(cache: cache)
+        XCTAssertEqual(s1.sessionCount, 2)
+        XCTAssertEqual(s1.totalTokens, 335)
+        XCTAssertEqual(s1.dailyTokensUTC["2026-12-20"], 335)
+
+        // Modify f1 -> incremental re-scan picks up updated total
+        let line1Updated = line1 + "{\"timestamp\":\"2026-12-20T12:00:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":250,\"cached_input_tokens\":60,\"output_tokens\":30,\"total_tokens\":280},\"last_token_usage\":{\"input_tokens\":150,\"cached_input_tokens\":40,\"output_tokens\":20,\"total_tokens\":170}}}}\n"
+        try line1Updated.write(to: f1, atomically: true, encoding: .utf8)
+
+        let s2 = await collector.collect(cache: cache)
+        XCTAssertEqual(s2.totalTokens, 505)
+
+        // Remove archived file -> pruned from cache
+        try FileManager.default.removeItem(at: f2)
+        let s3 = await collector.collect(cache: cache)
+        XCTAssertEqual(s3.sessionCount, 1)
+        XCTAssertEqual(s3.totalTokens, 280)
+        let entries = await cache.loadCodexFileEntries()
+        XCTAssertEqual(entries.count, 1)
+    }
 }
