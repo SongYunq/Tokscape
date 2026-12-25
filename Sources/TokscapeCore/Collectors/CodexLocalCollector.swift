@@ -1,31 +1,39 @@
 import Foundation
 
 public struct CodexLocalSummary: Sendable, Equatable {
-    /// Key format: "YYYY-MM-DD|YYYY-MM-DD" representing "utcDay|localDay".
+    /// Key format: "YYYY-MM-DD|YYYY-MM-DD" representing "utcDay|localDay" (all local providers).
     public var splitDailyTokens: [String: Int64]
+    /// Official `openai` provider UTC daily totals (reconciled via max against remote API).
     public var dailyTokensUTC: [String: Int64]
+    /// Non-`openai` third-party API provider UTC daily totals (added on top of official max).
+    public var thirdPartyDailyTokensUTC: [String: Int64]
     public var sessionCount: Int
     public var inputTokens: Int64
     public var cachedInputTokens: Int64
     public var outputTokens: Int64
     public var totalTokens: Int64
+    public var thirdPartyTokens: Int64
 
     public init(
         splitDailyTokens: [String: Int64] = [:],
         dailyTokensUTC: [String: Int64] = [:],
+        thirdPartyDailyTokensUTC: [String: Int64] = [:],
         sessionCount: Int = 0,
         inputTokens: Int64 = 0,
         cachedInputTokens: Int64 = 0,
         outputTokens: Int64 = 0,
-        totalTokens: Int64 = 0
+        totalTokens: Int64 = 0,
+        thirdPartyTokens: Int64 = 0
     ) {
         self.splitDailyTokens = splitDailyTokens
         self.dailyTokensUTC = dailyTokensUTC
+        self.thirdPartyDailyTokensUTC = thirdPartyDailyTokensUTC
         self.sessionCount = sessionCount
         self.inputTokens = inputTokens
         self.cachedInputTokens = cachedInputTokens
         self.outputTokens = outputTokens
         self.totalTokens = totalTokens
+        self.thirdPartyTokens = thirdPartyTokens
     }
 
     public static let empty = CodexLocalSummary()
@@ -172,15 +180,19 @@ public struct CodexLocalCollector: Sendable {
                         if let existing = cachedEntries[entry.fileKey],
                            entry.summary.totalTokens < existing.summary.totalTokens {
                             // Keep high-watermark summary while advancing metadata to avoid re-scanning truncated files.
+                            var preserved = existing.summary
+                            if preserved.modelProvider == "openai" && entry.summary.isThirdPartyProvider {
+                                preserved.modelProvider = entry.summary.modelProvider
+                            }
                             toUpsert.append(CodexCacheEntry(
                                 fileKey: entry.fileKey,
                                 path: entry.path,
                                 mtimeMs: entry.mtimeMs,
                                 fileSize: entry.fileSize,
                                 timeZoneID: existing.timeZoneID,
-                                summary: existing.summary
+                                summary: preserved
                             ))
-                            summariesByKey[entry.fileKey] = existing.summary
+                            summariesByKey[entry.fileKey] = preserved
                         } else {
                             toUpsert.append(entry)
                             summariesByKey[entry.fileKey] = entry.summary
@@ -197,21 +209,31 @@ public struct CodexLocalCollector: Sendable {
 
         var splitDaily: [String: Int64] = [:]
         var dailyUTC: [String: Int64] = [:]
+        var thirdPartyDailyUTC: [String: Int64] = [:]
         var totalInput: Int64 = 0
         var totalCached: Int64 = 0
         var totalOutput: Int64 = 0
         var totalTokens: Int64 = 0
+        var thirdPartyTokens: Int64 = 0
 
         for summary in summariesByKey.values {
+            let isThirdParty = summary.isThirdPartyProvider
             totalInput += summary.inputTokens
             totalCached += summary.cachedInputTokens
             totalOutput += summary.outputTokens
             totalTokens += summary.totalTokens
+            if isThirdParty {
+                thirdPartyTokens += summary.totalTokens
+            }
             for (splitKey, tokens) in summary.splitDailyTokens where tokens > 0 {
                 splitDaily[splitKey, default: 0] += tokens
                 if let sep = splitKey.firstIndex(of: "|") {
                     let utcDay = String(splitKey[..<sep])
-                    dailyUTC[utcDay, default: 0] += tokens
+                    if isThirdParty {
+                        thirdPartyDailyUTC[utcDay, default: 0] += tokens
+                    } else {
+                        dailyUTC[utcDay, default: 0] += tokens
+                    }
                 }
             }
         }
@@ -219,11 +241,13 @@ public struct CodexLocalCollector: Sendable {
         return CodexLocalSummary(
             splitDailyTokens: splitDaily,
             dailyTokensUTC: dailyUTC,
+            thirdPartyDailyTokensUTC: thirdPartyDailyUTC,
             sessionCount: summariesByKey.count,
             inputTokens: totalInput,
             cachedInputTokens: totalCached,
             outputTokens: totalOutput,
-            totalTokens: totalTokens
+            totalTokens: totalTokens,
+            thirdPartyTokens: thirdPartyTokens
         )
     }
 

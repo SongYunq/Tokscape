@@ -1,6 +1,7 @@
 import Foundation
 
 public enum CodexTranscriptFastScanner {
+    private static let sessionMetaNeedle: [UInt8] = Array("session_meta".utf8)
     private static let tokenUsageRecordNeedle: [UInt8] = Array("token_usage_record".utf8)
     private static let tokenCountNeedle: [UInt8] = Array("token_count".utf8)
 
@@ -17,6 +18,7 @@ public enum CodexTranscriptFastScanner {
         var totalCached: Int64 = 0
         var totalOutput: Int64 = 0
         var totalTokens: Int64 = 0
+        var modelProvider = "openai"
 
         var prevTotalKey: (Int64, Int64, Int64, Int64)? = nil
         var seenTokenUsageRecord = false
@@ -78,47 +80,54 @@ public enum CodexTranscriptFastScanner {
                 let lineLen = lineEnd - lineStart
                 if lineLen > 24 {
                     let lineBuf = UnsafeBufferPointer(start: base + lineStart, count: lineLen)
-                    let mayBeUsageRecord = containsNeedle(lineBuf, needle: tokenUsageRecordNeedle)
-                    let mayBeTokenCount = !mayBeUsageRecord && containsNeedle(lineBuf, needle: tokenCountNeedle)
-                    if mayBeUsageRecord || mayBeTokenCount {
+                    let mayBeSessionMeta = containsNeedle(lineBuf, needle: sessionMetaNeedle)
+                    let mayBeUsageRecord = !mayBeSessionMeta && containsNeedle(lineBuf, needle: tokenUsageRecordNeedle)
+                    let mayBeTokenCount = !mayBeSessionMeta && !mayBeUsageRecord && containsNeedle(lineBuf, needle: tokenCountNeedle)
+                    if mayBeSessionMeta || mayBeUsageRecord || mayBeTokenCount {
                         let lineData = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base + lineStart),
                                             count: lineLen,
                                             deallocator: .none)
                         if let event = try? decoder.decode(CodexLineEvent.self, from: lineData),
-                           let payload = event.payload,
-                           let tsStr = event.timestamp,
-                           let ts = DateKeyHelper.parseRFC3339Seconds(tsStr) {
-                            if event.type == "token_usage_record", let usage = payload.usage {
-                                if let rid = payload.responseId, !rid.isEmpty {
-                                    if !seenResponseIDs.insert(rid).inserted {
+                           let payload = event.payload {
+                            if event.type == "session_meta" {
+                                if let provider = payload.modelProvider?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                   !provider.isEmpty {
+                                    modelProvider = provider.lowercased()
+                                }
+                            } else if let tsStr = event.timestamp,
+                                      let ts = DateKeyHelper.parseRFC3339Seconds(tsStr) {
+                                if event.type == "token_usage_record", let usage = payload.usage {
+                                    if let rid = payload.responseId, !rid.isEmpty {
+                                        if !seenResponseIDs.insert(rid).inserted {
+                                            lineStart = lineEnd + 1
+                                            continue
+                                        }
+                                    }
+                                    seenTokenUsageRecord = true
+                                    recordStep(usage: usage, ts: ts)
+                                } else if !seenTokenUsageRecord,
+                                          event.type == "event_msg",
+                                          payload.type == "token_count",
+                                          let info = payload.info {
+                                    let ttu = info.totalTokenUsage
+                                    let curKey = (
+                                        ttu?.inputTokens ?? 0,
+                                        ttu?.cachedInputTokens ?? 0,
+                                        ttu?.outputTokens ?? 0,
+                                        ttu?.totalTokens ?? 0
+                                    )
+                                    // Skip consecutive duplicate token_count events (same cumulative tuple).
+                                    if let prev = prevTotalKey, prev == curKey {
                                         lineStart = lineEnd + 1
                                         continue
                                     }
-                                }
-                                seenTokenUsageRecord = true
-                                recordStep(usage: usage, ts: ts)
-                            } else if !seenTokenUsageRecord,
-                                      event.type == "event_msg",
-                                      payload.type == "token_count",
-                                      let info = payload.info {
-                                let ttu = info.totalTokenUsage
-                                let curKey = (
-                                    ttu?.inputTokens ?? 0,
-                                    ttu?.cachedInputTokens ?? 0,
-                                    ttu?.outputTokens ?? 0,
-                                    ttu?.totalTokens ?? 0
-                                )
-                                // Skip consecutive duplicate token_count events (same cumulative tuple).
-                                if let prev = prevTotalKey, prev == curKey {
-                                    lineStart = lineEnd + 1
-                                    continue
-                                }
-                                prevTotalKey = curKey
+                                    prevTotalKey = curKey
 
-                                // Always accumulate last_token_usage (never first total_token_usage)
-                                // so forked sessions do not double-count inherited parent history.
-                                if let last = info.lastTokenUsage {
-                                    recordStep(usage: last, ts: ts)
+                                    // Always accumulate last_token_usage (never first total_token_usage)
+                                    // so forked sessions do not double-count inherited parent history.
+                                    if let last = info.lastTokenUsage {
+                                        recordStep(usage: last, ts: ts)
+                                    }
                                 }
                             }
                         }
@@ -133,7 +142,8 @@ public enum CodexTranscriptFastScanner {
             inputTokens: totalInput,
             cachedInputTokens: totalCached,
             outputTokens: totalOutput,
-            totalTokens: totalTokens
+            totalTokens: totalTokens,
+            modelProvider: modelProvider
         )
     }
 
@@ -174,12 +184,14 @@ public enum CodexTranscriptFastScanner {
         let info: CodexTokenInfo?
         let responseId: String?
         let usage: CodexUsage?
+        let modelProvider: String?
 
         enum CodingKeys: String, CodingKey {
             case type
             case info
             case responseId = "response_id"
             case usage
+            case modelProvider = "model_provider"
         }
     }
 

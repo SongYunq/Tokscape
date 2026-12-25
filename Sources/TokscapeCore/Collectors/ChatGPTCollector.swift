@@ -81,7 +81,8 @@ public struct ChatGPTCollector: Sendable {
 
         let mergedLedger = await cache.mergeChatGPTDailyLedger(
             remoteDaily: remoteDaily,
-            localDailyUTC: local.dailyTokensUTC
+            localDailyUTC: local.dailyTokensUTC,
+            thirdPartyDailyUTC: local.thirdPartyDailyTokensUTC
         )
         let mergedMeta = await cache.mergeChatGPTLedgerMeta(
             longestRunningTurnSec: remote?.longestRunningTurnSec ?? 0,
@@ -126,6 +127,7 @@ public struct ChatGPTCollector: Sendable {
         var effectiveMap: [String: Int64] = [:]
         effectiveMap.reserveCapacity(ledger.count)
         var localAheadOfRemote: Int64 = 0
+        var thirdPartyTotal: Int64 = 0
 
         for (date, row) in ledger {
             let effective = row.effectiveTokens
@@ -135,6 +137,7 @@ public struct ChatGPTCollector: Sendable {
             if row.localTokens > row.remoteTokens {
                 localAheadOfRemote += (row.localTokens - row.remoteTokens)
             }
+            thirdPartyTotal += row.thirdPartyTokens
         }
 
         guard !effectiveMap.isEmpty else {
@@ -189,8 +192,14 @@ public struct ChatGPTCollector: Sendable {
         if let staleReason {
             statusNote = "\(staleReason)（当前展示本地账本）"
             isStale = true
+        } else if localAheadOfRemote > 0 && thirdPartyTotal > 0 {
+            statusNote = "本地账本 · 官网已核实（本地领先 +\(UsageFormatters.formatCompactTokens(localAheadOfRemote)) · 含第三方 API \(UsageFormatters.formatCompactTokens(thirdPartyTotal))）"
+            isStale = false
         } else if localAheadOfRemote > 0 {
             statusNote = "本地账本 · 官网已核实（本地实时领先 +\(UsageFormatters.formatCompactTokens(localAheadOfRemote))）"
+            isStale = false
+        } else if thirdPartyTotal > 0 && meta.lastRemoteSyncAt != nil {
+            statusNote = "本地账本 · 已与官网对账（含第三方 API +\(UsageFormatters.formatCompactTokens(thirdPartyTotal))）"
             isStale = false
         } else if meta.lastRemoteSyncAt != nil {
             statusNote = "本地账本 · 已与官网对账一致"

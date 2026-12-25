@@ -61,12 +61,12 @@ flowchart LR
 - **只增不减本地账本**：`UsageCacheStore` 内的 `agy_file_cache` 表以 `(mtime_ms, file_size)` 判断是否复用旧汇总，并发解析使用 Swift `TaskGroup`（受 CPU 核数约束）。主对话、侧边对话与子代理一经扫入 SQLite 即**永久留存**——后续删除本地目录或文件被截断缩容均不扣减历史总量（仅保留高水位汇总并推进元数据）；当存在已删留存会话时，顶部状态文案会提示账本留存数量。
 
 ### 3.2 ChatGPT（本地 SQLite 账本基本盘 + 官网定期对账补差）
-- **唯一展示基本盘**：`UsageCacheStore` 新增永久只增不减表 `chatgpt_daily_ledger`（按 UTC 日期 `YYYY-MM-DD` 分别保存 `remote_tokens` 与 `local_tokens` 两列单调高水位，每日有效值取 `max(remote_tokens, local_tokens)`）和元数据高水位表 `chatgpt_ledger_meta`（保存最长任务耗时、总会话数、最近远端同步时间与截止日期）。**所有展示指标（总量、峰值、周桶、累计曲线、连续天数）全部由本地账本从 `0` 起步直接汇总，不使用 `baseOffset` 偏移兜底**。
+- **唯一展示基本盘**：`UsageCacheStore` 新增永久只增不减表 `chatgpt_daily_ledger`（按 UTC 日期 `YYYY-MM-DD` 分别保存 `remote_tokens`、`local_tokens`、`third_party_tokens` 三列单调高水位，每日有效值为 `max(remote_tokens, local_tokens) + third_party_tokens`）和元数据高水位表 `chatgpt_ledger_meta`（保存最长任务耗时、总会话数、最近远端同步时间与截止日期）。**所有展示指标（总量、峰值、周桶、累计曲线、连续天数）全部由本地账本从 `0` 起步直接汇总，不使用 `baseOffset` 偏移兜底**。
 - **凭证来源**：优先 `$CODEX_HOME/auth.json`，否则 `~/.codex/auth.json`，仅在内存中读取 `tokens.access_token` 与 `tokens.account_id`。
 - **远端接口（对账补差员）**：`GET https://chatgpt.com/backend-api/wham/profiles/me`（超时 15 秒，自动刷新节流 **60 秒**，手动刷新防抖 **3 秒**）。远端仅负责把每日桶通过 `MAX(旧值, 新值)` 写入 `remote_tokens`——哪天官网更全（网页端、Codex Cloud、DOT）就自动补进本地账本；即使未来超过 365 天官网滑窗丢弃旧日期，或离线 / `401/403` / 接口异常，账本历史一天不丢。
 - **本地 Codex 日志采集（`CodexLocalCollector` + `CodexTranscriptFastScanner`）**：
   - 递归扫描 `$CODEX_HOME/sessions/**/*.jsonl` 与 `archived_sessions/**/*.jsonl`，通过 SQLite `codex_file_cache` 按 `(mtime_ms, file_size, tz_id)` 增量缓存并采用**只增不减账本模式**；以会话 UUID（或退化文件名）规范键去重，`sessions/` 归档移动到 `archived_sessions/` 零重算，并自动将历史全路径键幂等迁移为规范键。删除本地侧边对话或 Codex 自动清理旧文件均不扣减账本（文件截断同样保留高水位汇总）；
-  - **混合解析防漏记**：优先按 `token_usage_record`（含唯一 `response_id` 去重，完整覆盖上下文压缩请求与 Fork 新增消耗）累加 `payload.usage`；仅在文件尚无 `token_usage_record` 的早期段落沿用 `event_msg.token_count` 四元组去重 + `last_token_usage.total_tokens` 增量累加，按 UTC 日期写入 `local_tokens = MAX(旧值, 新值)`；旧库升级时通过 `PRAGMA user_version = 2` 一次性失效现存文件元数据触发重扫（不删除已留存的历史记录）。
+  - **混合解析防漏记 + 提供商分流**：优先按 `token_usage_record`（含唯一 `response_id` 去重，完整覆盖上下文压缩请求与 Fork 新增消耗）累加 `payload.usage`；仅在文件尚无 `token_usage_record` 的早期段落沿用 `event_msg.token_count` 四元组去重 + `last_token_usage.total_tokens` 增量累加。同时读取 `session_meta.payload.model_provider`：`openai` 写入 `local_tokens = MAX(旧值, 新值)` 与官网同源去重；非 `openai` 的第三方 API（如 `akile` 等中转站）写入独立列 `third_party_tokens = MAX(旧值, 新值)` 并严格做加法，避免同日使用网页端 + 第三方 API 时被 `max` 吞掉；旧库升级时通过 `PRAGMA user_version = 3` 保留 `remote_tokens` 与已留存记录、清空旧混合 `local_tokens` 并一次性重扫现存文件拆列（零吞数、零双算）。
 - **跨零点本地日期守恒平移**：账本入账严格按 UTC 分列防双算；展示投影阶段遍历 `codex_file_cache` 中所有 `utcDay != localDay` 的条目，用每个 `utcDay` 独立的初始预算将跨零点本地用量（如北京时间 `00:00–07:59`）守恒平移到对应本地日期，次日不会回跳且全历史总和严格守恒。
 - **旧缓存平滑升级**：首次升级且 `chatgpt_daily_ledger` 为空时，自动从旧 `provider_snapshot_cache` 的纯 UTC 键 `chatgpt_remote` 一次性种子写入每日账本与元数据（不读取已平移的 `chatgpt` 展示快照），离线升级也能立即呈现完整历史。
 

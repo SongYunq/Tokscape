@@ -77,19 +77,27 @@ public struct CodexFileSummary: Codable, Sendable, Equatable {
     public var cachedInputTokens: Int64
     public var outputTokens: Int64
     public var totalTokens: Int64
+    public var modelProvider: String
+
+    public var isThirdPartyProvider: Bool {
+        let normalized = modelProvider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !normalized.isEmpty && normalized != "openai"
+    }
 
     public init(
         splitDailyTokens: [String: Int64] = [:],
         inputTokens: Int64 = 0,
         cachedInputTokens: Int64 = 0,
         outputTokens: Int64 = 0,
-        totalTokens: Int64 = 0
+        totalTokens: Int64 = 0,
+        modelProvider: String = "openai"
     ) {
         self.splitDailyTokens = splitDailyTokens
         self.inputTokens = inputTokens
         self.cachedInputTokens = cachedInputTokens
         self.outputTokens = outputTokens
         self.totalTokens = totalTokens
+        self.modelProvider = modelProvider
     }
 }
 
@@ -122,15 +130,22 @@ public struct ChatGPTDailyLedgerRow: Sendable, Equatable {
     public var date: String
     public var remoteTokens: Int64
     public var localTokens: Int64
+    public var thirdPartyTokens: Int64
 
     public var effectiveTokens: Int64 {
-        max(remoteTokens, localTokens)
+        max(remoteTokens, localTokens) + thirdPartyTokens
     }
 
-    public init(date: String, remoteTokens: Int64 = 0, localTokens: Int64 = 0) {
+    public init(
+        date: String,
+        remoteTokens: Int64 = 0,
+        localTokens: Int64 = 0,
+        thirdPartyTokens: Int64 = 0
+    ) {
         self.date = date
         self.remoteTokens = remoteTokens
         self.localTokens = localTokens
+        self.thirdPartyTokens = thirdPartyTokens
     }
 }
 
@@ -222,7 +237,8 @@ public actor UsageCacheStore {
             cached_input_tokens INTEGER NOT NULL,
             output_tokens INTEGER NOT NULL,
             total_tokens INTEGER NOT NULL,
-            split_daily_json TEXT NOT NULL
+            split_daily_json TEXT NOT NULL,
+            model_provider TEXT NOT NULL DEFAULT 'openai'
         );
         CREATE TABLE IF NOT EXISTS provider_snapshot_cache (
             source TEXT PRIMARY KEY,
@@ -232,7 +248,8 @@ public actor UsageCacheStore {
         CREATE TABLE IF NOT EXISTS chatgpt_daily_ledger (
             date TEXT PRIMARY KEY,
             remote_tokens INTEGER NOT NULL DEFAULT 0,
-            local_tokens INTEGER NOT NULL DEFAULT 0
+            local_tokens INTEGER NOT NULL DEFAULT 0,
+            third_party_tokens INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS chatgpt_ledger_meta (
             id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -243,13 +260,52 @@ public actor UsageCacheStore {
         );
         """
         sqlite3_exec(db, sql, nil, nil, nil)
+        ensureColumnExists(
+            db: db,
+            table: "codex_file_cache",
+            column: "model_provider",
+            definition: "TEXT NOT NULL DEFAULT 'openai'"
+        )
+        ensureColumnExists(
+            db: db,
+            table: "chatgpt_daily_ledger",
+            column: "third_party_tokens",
+            definition: "INTEGER NOT NULL DEFAULT 0"
+        )
         migrateCodexFileKeysIfNeeded(db: db)
-        invalidateCodexMetadataForScannerUpgradeIfNeeded(db: db)
+        migrateToVersion3ProviderSplitIfNeeded(db: db)
     }
 
-    /// One-time metadata invalidation (without deleting ledger rows) so existing on-disk Codex
-    /// rollouts are re-scanned once to pick up compaction `token_usage_record` events.
-    private static func invalidateCodexMetadataForScannerUpgradeIfNeeded(db: OpaquePointer?) {
+    private static func ensureColumnExists(
+        db: OpaquePointer?,
+        table: String,
+        column: String,
+        definition: String
+    ) {
+        guard let db else { return }
+        var stmt: OpaquePointer?
+        let pragmaSQL = "PRAGMA table_info(\(table));"
+        guard sqlite3_prepare_v2(db, pragmaSQL, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return
+        }
+        var exists = false
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let name = readTextStatic(stmt, column: 1), name == column {
+                exists = true
+                break
+            }
+        }
+        sqlite3_finalize(stmt)
+        if !exists {
+            let alterSQL = "ALTER TABLE \(table) ADD COLUMN \(column) \(definition);"
+            sqlite3_exec(db, alterSQL, nil, nil, nil)
+        }
+    }
+
+    /// One-time v3 upgrade (keeping all remote and deleted ledger rows) so existing Codex
+    /// rollouts are re-scanned to classify `model_provider` and cleanly split `local_tokens`
+    /// (official OpenAI) from `third_party_tokens` (e.g. akile) without double counting.
+    private static func migrateToVersion3ProviderSplitIfNeeded(db: OpaquePointer?) {
         guard let db else { return }
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, "PRAGMA user_version;", -1, &stmt, nil) == SQLITE_OK, let stmt else {
@@ -262,13 +318,20 @@ public actor UsageCacheStore {
             version = 0
         }
         sqlite3_finalize(stmt)
-        guard version < 2 else { return }
+        guard version < 3 else { return }
 
         guard sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil) == SQLITE_OK else {
             return
         }
-        let updated = sqlite3_exec(db, "UPDATE codex_file_cache SET mtime_ms = -1, file_size = -1;", nil, nil, nil) == SQLITE_OK
-        let bumped = updated && sqlite3_exec(db, "PRAGMA user_version = 2;", nil, nil, nil) == SQLITE_OK
+        let resetMeta = sqlite3_exec(db, "UPDATE codex_file_cache SET mtime_ms = -1, file_size = -1;", nil, nil, nil) == SQLITE_OK
+        let resetLocalCols = resetMeta && sqlite3_exec(
+            db,
+            "UPDATE chatgpt_daily_ledger SET local_tokens = 0, third_party_tokens = 0;",
+            nil,
+            nil,
+            nil
+        ) == SQLITE_OK
+        let bumped = resetLocalCols && sqlite3_exec(db, "PRAGMA user_version = 3;", nil, nil, nil) == SQLITE_OK
         sqlite3_exec(db, bumped ? "COMMIT;" : "ROLLBACK;", nil, nil, nil)
     }
 
@@ -283,6 +346,7 @@ public actor UsageCacheStore {
         let outputTokens: Int64
         let totalTokens: Int64
         let splitDailyJSON: String
+        let modelProvider: String
     }
 
     /// Migrates legacy full-path keys in `codex_file_cache` to canonical UUID/filename keys,
@@ -308,7 +372,8 @@ public actor UsageCacheStore {
 
         let selectSQL = """
         SELECT file_key, path, mtime_ms, file_size, tz_id,
-               input_tokens, cached_input_tokens, output_tokens, total_tokens, split_daily_json
+               input_tokens, cached_input_tokens, output_tokens, total_tokens, split_daily_json,
+               model_provider
         FROM codex_file_cache;
         """
         var selectStmt: OpaquePointer?
@@ -324,6 +389,7 @@ public actor UsageCacheStore {
                let path = readTextStatic(selectStmt, column: 1),
                let tzID = readTextStatic(selectStmt, column: 4),
                let splitDailyJSON = readTextStatic(selectStmt, column: 9) {
+                let modelProvider = readTextStatic(selectStmt, column: 10) ?? "openai"
                 let candidate = MigratedCodexRow(
                     canonicalKey: CodexLocalCollector.canonicalFileKey(forPath: path.isEmpty ? fileKey : path),
                     path: path,
@@ -334,7 +400,8 @@ public actor UsageCacheStore {
                     cachedInputTokens: sqlite3_column_int64(selectStmt, 6),
                     outputTokens: sqlite3_column_int64(selectStmt, 7),
                     totalTokens: sqlite3_column_int64(selectStmt, 8),
-                    splitDailyJSON: splitDailyJSON
+                    splitDailyJSON: splitDailyJSON,
+                    modelProvider: modelProvider.isEmpty ? "openai" : modelProvider
                 )
                 if let existing = deduplicated[candidate.canonicalKey] {
                     let shouldReplace = candidate.totalTokens > existing.totalTokens ||
@@ -364,8 +431,9 @@ public actor UsageCacheStore {
         let insertSQL = """
         INSERT INTO codex_file_cache (
             file_key, path, mtime_ms, file_size, tz_id,
-            input_tokens, cached_input_tokens, output_tokens, total_tokens, split_daily_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            input_tokens, cached_input_tokens, output_tokens, total_tokens, split_daily_json,
+            model_provider
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         var insertStmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, insertSQL, -1, &insertStmt, nil) == SQLITE_OK, let insertStmt else {
@@ -387,6 +455,7 @@ public actor UsageCacheStore {
             sqlite3_bind_int64(insertStmt, 8, row.outputTokens)
             sqlite3_bind_int64(insertStmt, 9, row.totalTokens)
             sqlite3_bind_text(insertStmt, 10, row.splitDailyJSON, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(insertStmt, 11, row.modelProvider, -1, SQLITE_TRANSIENT)
             guard sqlite3_step(insertStmt) == SQLITE_DONE else {
                 sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
                 return
@@ -505,7 +574,8 @@ public actor UsageCacheStore {
         var result: [String: CodexCacheEntry] = [:]
         let sql = """
         SELECT file_key, path, mtime_ms, file_size, tz_id,
-               input_tokens, cached_input_tokens, output_tokens, total_tokens, split_daily_json
+               input_tokens, cached_input_tokens, output_tokens, total_tokens, split_daily_json,
+               model_provider
         FROM codex_file_cache;
         """
         var stmt: OpaquePointer?
@@ -529,6 +599,7 @@ public actor UsageCacheStore {
             let outputTokens = sqlite3_column_int64(stmt, 7)
             let totalTokens = sqlite3_column_int64(stmt, 8)
             let splitDaily = (try? decoder.decode([String: Int64].self, from: Data(splitDailyJSON.utf8))) ?? [:]
+            let modelProvider = readText(stmt, column: 10) ?? "openai"
 
             result[fileKey] = CodexCacheEntry(
                 fileKey: fileKey,
@@ -541,7 +612,8 @@ public actor UsageCacheStore {
                     inputTokens: inputTokens,
                     cachedInputTokens: cachedInputTokens,
                     outputTokens: outputTokens,
-                    totalTokens: totalTokens
+                    totalTokens: totalTokens,
+                    modelProvider: modelProvider.isEmpty ? "openai" : modelProvider
                 )
             )
         }
@@ -555,8 +627,9 @@ public actor UsageCacheStore {
         let sql = """
         INSERT INTO codex_file_cache (
             file_key, path, mtime_ms, file_size, tz_id,
-            input_tokens, cached_input_tokens, output_tokens, total_tokens, split_daily_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            input_tokens, cached_input_tokens, output_tokens, total_tokens, split_daily_json,
+            model_provider
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(file_key) DO UPDATE SET
             path = excluded.path,
             mtime_ms = excluded.mtime_ms,
@@ -566,7 +639,8 @@ public actor UsageCacheStore {
             cached_input_tokens = excluded.cached_input_tokens,
             output_tokens = excluded.output_tokens,
             total_tokens = excluded.total_tokens,
-            split_daily_json = excluded.split_daily_json;
+            split_daily_json = excluded.split_daily_json,
+            model_provider = excluded.model_provider;
         """
 
         var stmt: OpaquePointer?
@@ -582,6 +656,7 @@ public actor UsageCacheStore {
             else {
                 continue
             }
+            let normalizedProvider = entry.summary.modelProvider.isEmpty ? "openai" : entry.summary.modelProvider.lowercased()
             sqlite3_reset(stmt)
             sqlite3_clear_bindings(stmt)
             sqlite3_bind_text(stmt, 1, entry.fileKey, -1, SQLITE_TRANSIENT)
@@ -594,6 +669,7 @@ public actor UsageCacheStore {
             sqlite3_bind_int64(stmt, 8, entry.summary.outputTokens)
             sqlite3_bind_int64(stmt, 9, entry.summary.totalTokens)
             sqlite3_bind_text(stmt, 10, splitJSON, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 11, normalizedProvider, -1, SQLITE_TRANSIENT)
             sqlite3_step(stmt)
         }
 
@@ -603,7 +679,7 @@ public actor UsageCacheStore {
     public func loadChatGPTDailyLedger() -> [String: ChatGPTDailyLedgerRow] {
         guard let db else { return [:] }
         var result: [String: ChatGPTDailyLedgerRow] = [:]
-        let sql = "SELECT date, remote_tokens, local_tokens FROM chatgpt_daily_ledger;"
+        let sql = "SELECT date, remote_tokens, local_tokens, third_party_tokens FROM chatgpt_daily_ledger;"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
             return [:]
@@ -614,10 +690,12 @@ public actor UsageCacheStore {
             guard let date = readText(stmt, column: 0) else { continue }
             let remoteTokens = sqlite3_column_int64(stmt, 1)
             let localTokens = sqlite3_column_int64(stmt, 2)
+            let thirdPartyTokens = sqlite3_column_int64(stmt, 3)
             result[date] = ChatGPTDailyLedgerRow(
                 date: date,
                 remoteTokens: remoteTokens,
-                localTokens: localTokens
+                localTokens: localTokens,
+                thirdPartyTokens: thirdPartyTokens
             )
         }
         return result
@@ -625,12 +703,14 @@ public actor UsageCacheStore {
 
     public func mergeChatGPTDailyLedger(
         remoteDaily: [String: Int64],
-        localDailyUTC: [String: Int64]
+        localDailyUTC: [String: Int64],
+        thirdPartyDailyUTC: [String: Int64] = [:]
     ) -> [String: ChatGPTDailyLedgerRow] {
         guard let db else { return [:] }
         let hasRemote = remoteDaily.values.contains { $0 > 0 }
         let hasLocal = localDailyUTC.values.contains { $0 > 0 }
-        guard hasRemote || hasLocal else {
+        let hasThirdParty = thirdPartyDailyUTC.values.contains { $0 > 0 }
+        guard hasRemote || hasLocal || hasThirdParty else {
             return loadChatGPTDailyLedger()
         }
 
@@ -639,8 +719,8 @@ public actor UsageCacheStore {
 
         if hasRemote {
             let remoteSQL = """
-            INSERT INTO chatgpt_daily_ledger (date, remote_tokens, local_tokens)
-            VALUES (?, ?, 0)
+            INSERT INTO chatgpt_daily_ledger (date, remote_tokens, local_tokens, third_party_tokens)
+            VALUES (?, ?, 0, 0)
             ON CONFLICT(date) DO UPDATE SET
                 remote_tokens = MAX(chatgpt_daily_ledger.remote_tokens, excluded.remote_tokens);
             """
@@ -664,14 +744,39 @@ public actor UsageCacheStore {
 
         if succeeded && hasLocal {
             let localSQL = """
-            INSERT INTO chatgpt_daily_ledger (date, remote_tokens, local_tokens)
-            VALUES (?, 0, ?)
+            INSERT INTO chatgpt_daily_ledger (date, remote_tokens, local_tokens, third_party_tokens)
+            VALUES (?, 0, ?, 0)
             ON CONFLICT(date) DO UPDATE SET
                 local_tokens = MAX(chatgpt_daily_ledger.local_tokens, excluded.local_tokens);
             """
             var stmt: OpaquePointer?
             if sqlite3_prepare_v2(db, localSQL, -1, &stmt, nil) == SQLITE_OK, let stmt {
                 for (date, tokens) in localDailyUTC where tokens > 0 {
+                    sqlite3_reset(stmt)
+                    sqlite3_clear_bindings(stmt)
+                    sqlite3_bind_text(stmt, 1, date, -1, SQLITE_TRANSIENT)
+                    sqlite3_bind_int64(stmt, 2, tokens)
+                    if sqlite3_step(stmt) != SQLITE_DONE {
+                        succeeded = false
+                        break
+                    }
+                }
+                sqlite3_finalize(stmt)
+            } else {
+                succeeded = false
+            }
+        }
+
+        if succeeded && hasThirdParty {
+            let thirdPartySQL = """
+            INSERT INTO chatgpt_daily_ledger (date, remote_tokens, local_tokens, third_party_tokens)
+            VALUES (?, 0, 0, ?)
+            ON CONFLICT(date) DO UPDATE SET
+                third_party_tokens = MAX(chatgpt_daily_ledger.third_party_tokens, excluded.third_party_tokens);
+            """
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, thirdPartySQL, -1, &stmt, nil) == SQLITE_OK, let stmt {
+                for (date, tokens) in thirdPartyDailyUTC where tokens > 0 {
                     sqlite3_reset(stmt)
                     sqlite3_clear_bindings(stmt)
                     sqlite3_bind_text(stmt, 1, date, -1, SQLITE_TRANSIENT)

@@ -534,7 +534,7 @@ final class TokscapeCoreTests: XCTestCase {
             '\(archivedPath)', '\(archivedPath)', 2000, 900, 'Asia/Shanghai',
             200, 30, 50, 250, '{"2026-12-20|2026-12-20":250}'
         );
-        PRAGMA user_version = 2;
+        PRAGMA user_version = 3;
         """
         XCTAssertEqual(sqlite3_exec(db, setupSQL, nil, nil, nil), SQLITE_OK)
         sqlite3_close(db)
@@ -618,7 +618,7 @@ final class TokscapeCoreTests: XCTestCase {
         XCTAssertEqual(sqlite3_exec(db, setupSQL, nil, nil, nil), SQLITE_OK)
         sqlite3_close(db)
 
-        // Opening UsageCacheStore must bump user_version to 2 and invalidate metadata while preserving deleted rows.
+        // Opening UsageCacheStore must bump user_version to 3 and invalidate metadata while preserving deleted rows.
         let cache = UsageCacheStore(databaseURL: dbURL)
         let collector = CodexLocalCollector(codexHomeURL: tempRoot, timeZone: shanghaiTZ)
         let summary = await collector.collect(cache: cache)
@@ -630,9 +630,105 @@ final class TokscapeCoreTests: XCTestCase {
         var stmt: OpaquePointer?
         XCTAssertEqual(sqlite3_prepare_v2(checkDB, "PRAGMA user_version;", -1, &stmt, nil), SQLITE_OK)
         XCTAssertEqual(sqlite3_step(stmt), SQLITE_ROW)
-        XCTAssertEqual(sqlite3_column_int(stmt, 0), 2)
+        XCTAssertEqual(sqlite3_column_int(stmt, 0), 3)
         sqlite3_finalize(stmt)
         sqlite3_close(checkDB)
+    }
+
+    func testCodexThirdPartyProviderNotSwallowedByRemoteAndMigratesCleanlyWithoutDoubleCount() async throws {
+        // 1. Verify scanner captures model_provider from session_meta.
+        let akileJSONL = """
+        {"timestamp":"2026-12-22T02:00:00.000Z","type":"session_meta","payload":{"id":"a1","model_provider":"Akile"}}
+        {"timestamp":"2026-12-22T02:01:00.000Z","type":"token_usage_record","payload":{"response_id":"r-akile","usage":{"input_tokens":180,"cached_input_tokens":0,"output_tokens":20,"total_tokens":200}}}
+        """
+        let openaiJSONL = """
+        {"timestamp":"2026-12-22T03:00:00.000Z","type":"session_meta","payload":{"id":"o1","model_provider":"openai"}}
+        {"timestamp":"2026-12-22T03:01:00.000Z","type":"token_usage_record","payload":{"response_id":"r-openai","usage":{"input_tokens":360,"cached_input_tokens":0,"output_tokens":40,"total_tokens":400}}}
+        """
+        let akileSummary = CodexTranscriptFastScanner.scan(data: Data(akileJSONL.utf8), timeZone: shanghaiTZ)
+        XCTAssertEqual(akileSummary.modelProvider, "akile")
+        XCTAssertTrue(akileSummary.isThirdPartyProvider)
+        let openaiSummary = CodexTranscriptFastScanner.scan(data: Data(openaiJSONL.utf8), timeZone: shanghaiTZ)
+        XCTAssertEqual(openaiSummary.modelProvider, "openai")
+        XCTAssertFalse(openaiSummary.isThirdPartyProvider)
+
+        // 2. Verify same-day web ChatGPT + third-party API does NOT swallow third-party usage.
+        let ledger: [String: ChatGPTDailyLedgerRow] = [
+            "2026-12-22": ChatGPTDailyLedgerRow(
+                date: "2026-12-22",
+                remoteTokens: 50_000_000,
+                localTokens: 10_000_000,
+                thirdPartyTokens: 20_000_000
+            )
+        ]
+        let meta = ChatGPTLedgerMeta(lastRemoteSyncAt: Date(timeIntervalSince1970: 1_797_900_000))
+        let snapshot = ChatGPTCollector.buildSnapshotFromLedger(
+            ledger: ledger,
+            meta: meta,
+            local: .empty,
+            staleReason: nil,
+            timeZone: shanghaiTZ
+        )
+        XCTAssertEqual(snapshot.lifetimeTokens, 70_000_000)
+        XCTAssertEqual(snapshot.dailyBuckets.first?.tokens, 70_000_000)
+        XCTAssertTrue(snapshot.statusNote?.contains("含第三方 API") ?? false)
+
+        // 3. Verify v2 -> v3 migration cleanly splits previously mixed local_tokens without double counting.
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tokscape-codex-v3-\(UUID().uuidString)", isDirectory: true)
+        let sessionDir = tempRoot.appendingPathComponent("sessions/2026/12/22", isDirectory: true)
+        try FileManager.default.createDirectory(at: sessionDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let idOpenAI = "01a29900-0000-7000-8000-000000000001"
+        let idAkile = "01a29900-0000-7000-8000-000000000002"
+        let fOpenAI = sessionDir.appendingPathComponent("rollout-2026-12-22T03-00-00-\(idOpenAI).jsonl")
+        let fAkile = sessionDir.appendingPathComponent("rollout-2026-12-22T02-00-00-\(idAkile).jsonl")
+        try openaiJSONL.write(to: fOpenAI, atomically: true, encoding: .utf8)
+        try akileJSONL.write(to: fAkile, atomically: true, encoding: .utf8)
+
+        let dbURL = tempRoot.appendingPathComponent("cache.sqlite")
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil), SQLITE_OK)
+        let seedV2SQL = """
+        CREATE TABLE codex_file_cache (
+            file_key TEXT PRIMARY KEY,
+            path TEXT NOT NULL,
+            mtime_ms INTEGER NOT NULL,
+            file_size INTEGER NOT NULL,
+            tz_id TEXT NOT NULL,
+            input_tokens INTEGER NOT NULL,
+            cached_input_tokens INTEGER NOT NULL,
+            output_tokens INTEGER NOT NULL,
+            total_tokens INTEGER NOT NULL,
+            split_daily_json TEXT NOT NULL
+        );
+        CREATE TABLE chatgpt_daily_ledger (
+            date TEXT PRIMARY KEY,
+            remote_tokens INTEGER NOT NULL DEFAULT 0,
+            local_tokens INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT INTO chatgpt_daily_ledger (date, remote_tokens, local_tokens) VALUES ('2026-12-22', 500, 600);
+        PRAGMA user_version = 2;
+        """
+        XCTAssertEqual(sqlite3_exec(db, seedV2SQL, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(db)
+
+        let cache = UsageCacheStore(databaseURL: dbURL)
+        let missingAuth = tempRoot.appendingPathComponent("missing-auth.json")
+        let collector = ChatGPTCollector(
+            authFileURL: missingAuth,
+            localCollector: CodexLocalCollector(codexHomeURL: tempRoot, timeZone: shanghaiTZ),
+            timeZone: shanghaiTZ
+        )
+        let migratedSnap = await collector.collect(cache: cache, forceRefresh: false)
+        let migratedLedger = await cache.loadChatGPTDailyLedger()
+        let row = try XCTUnwrap(migratedLedger["2026-12-22"])
+        XCTAssertEqual(row.remoteTokens, 500)
+        XCTAssertEqual(row.localTokens, 400)
+        XCTAssertEqual(row.thirdPartyTokens, 200)
+        XCTAssertEqual(row.effectiveTokens, 700) // max(500, 400) + 200 (zero swallow, zero double count)
+        XCTAssertEqual(migratedSnap.lifetimeTokens, 700)
     }
 
     func testAGYScannerFallbackTimestampWhenCreatedAtMissing() {
