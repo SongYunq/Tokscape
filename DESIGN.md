@@ -23,16 +23,13 @@ Tokscape 定位为轻量、克制的个人桌面工具：打开即看最近一�
 ```mermaid
 flowchart LR
     A["Antigravity 本地日志 (transcript.jsonl)"] --> C1["AGYCollector + FastScanner"]
-    B["ChatGPT 接口 (wham/profiles/me)"] --> C2["ChatGPTCollector (双校验)"]
+    B["ChatGPT 官网接口 (定期对账补差)"] --> C2["ChatGPTCollector"]
     B2["Codex 本地日志 (sessions & archived_sessions)"] --> C3["CodexLocalCollector + FastScanner"]
-    C3 --> C2
-    C1 --> D["UsageCacheStore (SQLite WAL)"]
-    C2 --> D
+    C1 --> D["UsageCacheStore (SQLite 唯一账本基本盘)"]
     C3 --> D
-    C1 --> E["Aggregator (跨源合并)"]
-    C2 --> E
-    D --> F["UsageService"]
-    E --> F
+    C2 --> D
+    D --> E["Aggregator (双源从 0 起步合并)"]
+    E --> F["UsageService"]
     F --> G["UsageViewModel (PreparedSourceVisuals 预计算)"]
     G --> H["SwiftUI + Liquid Glass + Canvas UI"]
 ```
@@ -63,22 +60,18 @@ flowchart LR
 - **最长任务用时口径**：按 `USER_INPUT` 切分轮次；相邻记录间隔 `> 600` 秒（10 分钟）视为电脑休眠或等待确认，自动断段不计入活跃耗时。
 - **只增不减本地账本**：`UsageCacheStore` 内的 `agy_file_cache` 表以 `(mtime_ms, file_size)` 判断是否复用旧汇总，并发解析使用 Swift `TaskGroup`（受 CPU 核数约束）。主对话、侧边对话与子代理一经扫入 SQLite 即**永久留存**——后续删除本地目录或文件被截断缩容均不扣减历史总量（仅保留高水位汇总并推进元数据）；当存在已删留存会话时，顶部状态文案会提示账本留存数量。
 
-### 3.2 ChatGPT（官网底座 + 本机 Codex 实时双校验）
+### 3.2 ChatGPT（本地 SQLite 账本基本盘 + 官网定期对账补差）
+- **唯一展示基本盘**：`UsageCacheStore` 新增永久只增不减表 `chatgpt_daily_ledger`（按 UTC 日期 `YYYY-MM-DD` 分别保存 `remote_tokens` 与 `local_tokens` 两列单调高水位，每日有效值取 `max(remote_tokens, local_tokens)`）和元数据高水位表 `chatgpt_ledger_meta`（保存最长任务耗时、总会话数、最近远端同步时间与截止日期）。**所有展示指标（总量、峰值、周桶、累计曲线、连续天数）全部由本地账本从 `0` 起步直接汇总，不使用 `baseOffset` 偏移兜底**。
 - **凭证来源**：优先 `$CODEX_HOME/auth.json`，否则 `~/.codex/auth.json`，仅在内存中读取 `tokens.access_token` 与 `tokens.account_id`。
-- **远端接口**：`GET https://chatgpt.com/backend-api/wham/profiles/me`（超时 15 秒，原始未校准响应单独缓存在 `provider_snapshot_cache` 的 `chatgpt_remote` 键中，保证重复校准幂等不双算）
-  - `Authorization: Bearer <access_token>`
-  - `ChatGPT-Account-ID: <account_id>`
-  - `originator: Codex Desktop`
-- **读取字段**：`stats` 下的 `lifetime_tokens`、`peak_daily_tokens`、`current_streak_days`、`longest_streak_days`、`total_threads`、`longest_running_turn_sec`、`daily_usage_buckets`、`weekly_usage_buckets`、`cumulative_daily_usage_buckets`，以及 `metadata.stats_as_of`。
-- **本地实时双校验（`CodexLocalCollector` + `CodexTranscriptFastScanner`）**：
-  - 递归扫描 `$CODEX_HOME/sessions/**/*.jsonl` 与 `archived_sessions/**/*.jsonl`，通过 SQLite `codex_file_cache` 按 `(mtime_ms, file_size, tz_id)` 增量缓存并采用**只增不减账本模式**；以会话 UUID（或退化文件名）规范键去重，`sessions/` 归档移动到 `archived_sessions/` 零重算，并自动将历史全路径键幂等迁移为规范键。删除本地侧边对话或 Codex 自动清理旧文件均不扣减账本（文件截断同样保留高水位汇总），兜住官网延迟窗口期的数据缺口；
-  - 快速预筛含 `token_count` 的日志行，按 `total_token_usage` 四元组跳过连续重复事件，且仅累加 `last_token_usage.total_tokens`（避免 Fork 会话重复计入父会话历史）；
-  - **UTC 日校验取大值**：每个 UTC 日期取 `max(官网值, 本地值)`。官网更高时严格保留官网（覆盖网页端、Codex Cloud、DOT 等多端）；官网批处理滞后导致本地更高时，自动补齐差额 `delta = 本地值 - 官网值` 并同步重算总量、峰值、周桶、累计曲线与连续天数；
-  - **本机今日时区守恒对齐**：对落在前一个 UTC 日、但属于本机今日（如北京时间 `00:00–07:59`）的本机用量，从对应 UTC 日守恒转移至本机今日，确保凌晨使用也能实时点亮今日用量与热力图最后一格且总量严格守恒。
-- **节流与降级**：远端自动刷新至少间隔 **60 秒**，手动刷新带 **3 秒** 防抖；若凭证缺失、返回 `401/403` 或网络异常，自动回退 `chatgpt_remote` 缓存并叠加最新本地日志，在标题栏与详情条标注「缓存」/「补齐延迟」状态。
+- **远端接口（对账补差员）**：`GET https://chatgpt.com/backend-api/wham/profiles/me`（超时 15 秒，自动刷新节流 **60 秒**，手动刷新防抖 **3 秒**）。远端仅负责把每日桶通过 `MAX(旧值, 新值)` 写入 `remote_tokens`——哪天官网更全（网页端、Codex Cloud、DOT）就自动补进本地账本；即使未来超过 365 天官网滑窗丢弃旧日期，或离线 / `401/403` / 接口异常，账本历史一天不丢。
+- **本地 Codex 日志采集（`CodexLocalCollector` + `CodexTranscriptFastScanner`）**：
+  - 递归扫描 `$CODEX_HOME/sessions/**/*.jsonl` 与 `archived_sessions/**/*.jsonl`，通过 SQLite `codex_file_cache` 按 `(mtime_ms, file_size, tz_id)` 增量缓存并采用**只增不减账本模式**；以会话 UUID（或退化文件名）规范键去重，`sessions/` 归档移动到 `archived_sessions/` 零重算，并自动将历史全路径键幂等迁移为规范键。删除本地侧边对话或 Codex 自动清理旧文件均不扣减账本（文件截断同样保留高水位汇总）；
+  - 快速预筛含 `token_count` 的日志行，按 `total_token_usage` 四元组跳过连续重复事件，且仅累加 `last_token_usage.total_tokens`（避免 Fork 会话重复计入父会话历史），按 UTC 日期写入 `local_tokens = MAX(旧值, 新值)`。
+- **跨零点本地日期守恒平移**：账本入账严格按 UTC 分列防双算；展示投影阶段遍历 `codex_file_cache` 中所有 `utcDay != localDay` 的条目，用每个 `utcDay` 独立的初始预算将跨零点本地用量（如北京时间 `00:00–07:59`）守恒平移到对应本地日期，次日不会回跳且全历史总和严格守恒。
+- **旧缓存平滑升级**：首次升级且 `chatgpt_daily_ledger` 为空时，自动从旧 `provider_snapshot_cache` 的纯 UTC 键 `chatgpt_remote` 一次性种子写入每日账本与元数据（不读取已平移的 `chatgpt` 展示快照），离线升级也能立即呈现完整历史。
 
 ### 3.3 Totally 合并口径
-在 `Aggregator.merge` 中对 Antigravity 与 ChatGPT 执行同构合并：
+在 `Aggregator.merge` 中对 Antigravity 与 ChatGPT 两份本地 SQLite 账本执行同构合并，均从 `0` 起步计算，确保顶部 KPI「累计 Token 数」与累计曲线终点永远严格相等：
 - **累计 Token 数 / 总会话数**：双源直接相加。
 - **每日活动**：按本地日期 `YYYY-MM-DD` 取并集相加，同时保留每日的 `agyTokens` 与 `chatgptTokens` 拆分。
 - **Token 使用峰值**：取合并后每日序列最大值与各单源历史峰值中的最大者。

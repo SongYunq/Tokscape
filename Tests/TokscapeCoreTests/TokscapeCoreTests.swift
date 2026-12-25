@@ -275,31 +275,20 @@ final class TokscapeCoreTests: XCTestCase {
         XCTAssertEqual(summary.splitDailyTokens["2026-12-20|2026-12-21"], 2400)
     }
 
-    func testChatGPTDualReconciliationPrefersRemoteAndCompensatesLag() {
-        let remote = ProviderSnapshot(
-            source: .chatgpt,
-            lifetimeTokens: 1_000,
-            peakDailyTokens: 600,
+    func testChatGPTLedgerProjectionFromZeroAndConservedLocalShift() {
+        let ledger: [String: ChatGPTDailyLedgerRow] = [
+            "2026-12-16": ChatGPTDailyLedgerRow(date: "2026-12-16", remoteTokens: 600, localTokens: 150), // remote higher (web/cloud)
+            "2026-12-20": ChatGPTDailyLedgerRow(date: "2026-12-20", remoteTokens: 400, localTokens: 800)  // local ahead of remote
+        ]
+        let meta = ChatGPTLedgerMeta(
             longestRunningTurnSec: 900,
-            longestStreakDays: 2,
-            currentStreakDays: 2,
             totalThreads: 10,
-            dailyBuckets: [
-                DailyBucket(date: "2026-12-16", tokens: 600, chatgptTokens: 600), // remote higher (web/cloud)
-                DailyBucket(date: "2026-12-20", tokens: 400, chatgptTokens: 400)  // remote lagging
-            ],
-            weeklyBuckets: [],
-            cumulativeBuckets: [
-                DailyBucket(date: "2026-12-16", tokens: 600, chatgptTokens: 600),
-                DailyBucket(date: "2026-12-20", tokens: 1_000, chatgptTokens: 1_000)
-            ],
-            fetchedAt: Date(timeIntervalSince1970: 1_797_790_000),
-            statsAsOf: "2026-12-20"
+            lastRemoteSyncAt: Date(timeIntervalSince1970: 1_797_790_000),
+            lastStatsAsOf: "2026-12-20"
         )
-
         let local = CodexLocalSummary(
             splitDailyTokens: [
-                "2026-12-16|2026-12-16": 150, // lower than remote -> must keep remote 600
+                "2026-12-16|2026-12-16": 150,
                 "2026-12-20|2026-12-20": 500, // UTC 12-20 daytime
                 "2026-12-20|2026-12-21": 300  // UTC 12-20 16:00-23:59 == Shanghai 12-21 00:00-07:59
             ],
@@ -311,35 +300,129 @@ final class TokscapeCoreTests: XCTestCase {
             totalTokens: 950
         )
 
-        // Check at 2026-12-21 04:00+08 (localToday = 2026-12-21)
+        // Check at 2026-12-21 04:00+08
         let earlyMorning = Date(timeIntervalSince1970: DateKeyHelper.parseRFC3339Seconds("2026-12-21T04:00:00+08:00")!)
-        let r1 = ChatGPTCollector.reconcile(
-            remote: remote,
+        let r1 = ChatGPTCollector.buildSnapshotFromLedger(
+            ledger: ledger,
+            meta: meta,
             local: local,
             staleReason: nil,
             now: earlyMorning,
             timeZone: shanghaiTZ
         )
-        // Compensation on 2026-12-20 UTC = 800 - 400 = 400 -> lifetime = 1000 + 400 = 1400
+
+        // Zero-based exact conservation: 600 + 500 + 300 = 1400
         XCTAssertEqual(r1.lifetimeTokens, 1_400)
         XCTAssertEqual(r1.dailyBuckets.first(where: { $0.date == "2026-12-16" })?.tokens, 600) // remote wins
         XCTAssertEqual(r1.dailyBuckets.first(where: { $0.date == "2026-12-20" })?.tokens, 500) // 800 - 300 shifted
-        XCTAssertEqual(r1.dailyBuckets.first(where: { $0.date == "2026-12-21" })?.tokens, 300) // shifted to localToday
-        XCTAssertEqual(r1.cumulativeBuckets.last?.tokens, 1_400)
+        XCTAssertEqual(r1.dailyBuckets.first(where: { $0.date == "2026-12-21" })?.tokens, 300) // shifted to local day
         XCTAssertEqual(r1.dailyBuckets.reduce(0) { $0 + $1.tokens }, 1_400)
+        XCTAssertEqual(r1.cumulativeBuckets.first?.tokens, 600)
+        XCTAssertEqual(r1.cumulativeBuckets.last?.tokens, 1_400)
+        XCTAssertEqual(r1.longestRunningTurnSec, 900)
+        XCTAssertEqual(r1.totalThreads, 10)
         XCTAssertFalse(r1.isStaleCache)
-        XCTAssertTrue(r1.statusNote?.contains("补齐延迟") ?? false)
+        XCTAssertTrue(r1.statusNote?.contains("本地实时领先") ?? false)
 
-        // Re-running with the same immutable `remote` must be strictly idempotent (zero double counting)
-        let r2 = ChatGPTCollector.reconcile(
-            remote: remote,
+        // Projecting on the next day (2026-12-22) keeps the 300 tokens on 2026-12-21 without bouncing back.
+        let nextDay = Date(timeIntervalSince1970: DateKeyHelper.parseRFC3339Seconds("2026-12-22T12:00:00+08:00")!)
+        let r2 = ChatGPTCollector.buildSnapshotFromLedger(
+            ledger: ledger,
+            meta: meta,
             local: local,
             staleReason: nil,
-            now: earlyMorning,
+            now: nextDay,
             timeZone: shanghaiTZ
         )
-        XCTAssertEqual(r2.lifetimeTokens, r1.lifetimeTokens)
+        XCTAssertEqual(r2.lifetimeTokens, 1_400)
         XCTAssertEqual(r2.dailyBuckets, r1.dailyBuckets)
+        XCTAssertEqual(r2.cumulativeBuckets, r1.cumulativeBuckets)
+    }
+
+    func testChatGPTLocalLedgerMonotonicAndSurvivesRemoteWindowDrop() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tokscape-gpt-ledger-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let cache = UsageCacheStore(databaseURL: tempRoot.appendingPathComponent("cache.sqlite"))
+
+        // Initial merge: remote has an old day + lagging today; local leads today.
+        let m1 = await cache.mergeChatGPTDailyLedger(
+            remoteDaily: ["2025-03-01": 500, "2026-12-20": 400],
+            localDailyUTC: ["2026-12-20": 800]
+        )
+        XCTAssertEqual(m1.values.reduce(Int64(0)) { $0 + $1.effectiveTokens }, 1_300)
+
+        // Remote rolling 365-day window drops 2025-03-01 and local files are cleared; remote now exceeds 800 on 12-20.
+        let m2 = await cache.mergeChatGPTDailyLedger(
+            remoteDaily: ["2026-12-20": 900, "2026-12-21": 200],
+            localDailyUTC: [:]
+        )
+        XCTAssertEqual(m2["2025-03-01"]?.effectiveTokens, 500)
+        XCTAssertEqual(m2["2026-12-20"]?.remoteTokens, 900)
+        XCTAssertEqual(m2["2026-12-20"]?.localTokens, 800)
+        XCTAssertEqual(m2["2026-12-20"]?.effectiveTokens, 900)
+        XCTAssertEqual(m2["2026-12-21"]?.effectiveTokens, 200)
+        XCTAssertEqual(m2.values.reduce(Int64(0)) { $0 + $1.effectiveTokens }, 1_600)
+
+        // Lower remote value must never reduce existing high-watermark.
+        let m3 = await cache.mergeChatGPTDailyLedger(
+            remoteDaily: ["2026-12-20": 100],
+            localDailyUTC: [:]
+        )
+        XCTAssertEqual(m3["2026-12-20"]?.remoteTokens, 900)
+        XCTAssertEqual(m3["2026-12-20"]?.effectiveTokens, 900)
+    }
+
+    func testChatGPTLedgerSeedsFromLegacyRemoteSnapshotCache() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tokscape-gpt-seed-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let cache = UsageCacheStore(databaseURL: tempRoot.appendingPathComponent("cache.sqlite"))
+        let syncedAt = Date(timeIntervalSince1970: 1_797_790_000)
+        let legacyRemote = ProviderSnapshot(
+            source: .chatgpt,
+            lifetimeTokens: 1_000,
+            peakDailyTokens: 600,
+            longestRunningTurnSec: 420,
+            longestStreakDays: 2,
+            currentStreakDays: 2,
+            totalThreads: 12,
+            dailyBuckets: [
+                DailyBucket(date: "2026-12-16", tokens: 600, chatgptTokens: 600),
+                DailyBucket(date: "2026-12-20", tokens: 400, chatgptTokens: 400)
+            ],
+            fetchedAt: syncedAt,
+            statsAsOf: "2026-12-20",
+            isStaleCache: false
+        )
+        await cache.saveSnapshot(legacyRemote, forKey: ChatGPTCollector.remoteCacheKey)
+
+        let missingAuth = tempRoot.appendingPathComponent("missing-auth.json")
+        let collector = ChatGPTCollector(
+            authFileURL: missingAuth,
+            localCollector: CodexLocalCollector(codexHomeURL: tempRoot, timeZone: shanghaiTZ),
+            timeZone: shanghaiTZ
+        )
+        let snapshot = await collector.collect(cache: cache, forceRefresh: false)
+        XCTAssertTrue(snapshot.isStaleCache)
+        XCTAssertEqual(snapshot.lifetimeTokens, 1_000)
+        XCTAssertEqual(snapshot.longestRunningTurnSec, 420)
+        XCTAssertEqual(snapshot.totalThreads, 12)
+        XCTAssertEqual(snapshot.statsAsOf, "2026-12-20")
+        XCTAssertTrue(snapshot.statusNote?.contains("当前展示本地账本") ?? false)
+
+        let ledger = await cache.loadChatGPTDailyLedger()
+        XCTAssertEqual(ledger["2026-12-16"]?.remoteTokens, 600)
+        XCTAssertEqual(ledger["2026-12-20"]?.remoteTokens, 400)
+        let meta = await cache.loadChatGPTLedgerMeta()
+        XCTAssertEqual(meta.longestRunningTurnSec, 420)
+        XCTAssertEqual(meta.totalThreads, 12)
+        XCTAssertEqual(meta.lastStatsAsOf, "2026-12-20")
+        XCTAssertNotNil(meta.lastRemoteSyncAt)
     }
 
     func testCodexAppendOnlyLedgerRetainsDeletedAndDeduplicatesArchivedMoves() async throws {
