@@ -9,10 +9,15 @@ public enum AGYTranscriptFastScanner {
         guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else {
             return nil
         }
-        return scan(data: data, timeZone: timeZone)
+        let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate?.timeIntervalSince1970
+        return scan(data: data, timeZone: timeZone, fallbackTimestamp: mtime)
     }
 
-    public static func scan(data: Data, timeZone: TimeZone = .current) -> AGYFileSummary {
+    public static func scan(
+        data: Data,
+        timeZone: TimeZone = .current,
+        fallbackTimestamp: TimeInterval? = nil
+    ) -> AGYFileSummary {
         var dailyTokens: [String: Int64] = [:]
         var models: [String: AGYModelAccumulator] = [:]
         var totalInput: Int64 = 0
@@ -23,6 +28,7 @@ public enum AGYTranscriptFastScanner {
         var prevTs: TimeInterval = 0
         var segActive: TimeInterval = 0
         var maxTurnSec: TimeInterval = 0
+        var lastValidTs: TimeInterval? = nil
 
         // Reusable offset cache to avoid repeated TimeZone lookups per line
         var lastDayIndex: Int64 = Int64.min
@@ -45,6 +51,9 @@ public enum AGYTranscriptFastScanner {
                     parseTopLevelLine(lineBuf, into: &fields)
 
                     let ts = fields.timestamp
+                    if let ts {
+                        lastValidTs = ts
+                    }
                     if fields.isUserInput {
                         if hasSegment && segActive > maxTurnSec {
                             maxTurnSec = segActive
@@ -90,9 +99,9 @@ public enum AGYTranscriptFastScanner {
                         totalCacheRead += cr
                         totalOutput += out
 
-                        if let ts {
-                            let offset = TimeInterval(timeZone.secondsFromGMT(for: Date(timeIntervalSince1970: ts)))
-                            let localDay = Int64(floor((ts + offset) / 86_400.0))
+                        if let effectiveTs = ts ?? lastValidTs ?? fallbackTimestamp {
+                            let offset = TimeInterval(timeZone.secondsFromGMT(for: Date(timeIntervalSince1970: effectiveTs)))
+                            let localDay = Int64(floor((effectiveTs + offset) / 86_400.0))
                             let dayKey: String
                             if localDay == lastDayIndex {
                                 dayKey = lastDayString

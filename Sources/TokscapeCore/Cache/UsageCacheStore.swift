@@ -244,6 +244,32 @@ public actor UsageCacheStore {
         """
         sqlite3_exec(db, sql, nil, nil, nil)
         migrateCodexFileKeysIfNeeded(db: db)
+        invalidateCodexMetadataForScannerUpgradeIfNeeded(db: db)
+    }
+
+    /// One-time metadata invalidation (without deleting ledger rows) so existing on-disk Codex
+    /// rollouts are re-scanned once to pick up compaction `token_usage_record` events.
+    private static func invalidateCodexMetadataForScannerUpgradeIfNeeded(db: OpaquePointer?) {
+        guard let db else { return }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "PRAGMA user_version;", -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return
+        }
+        let version: Int32
+        if sqlite3_step(stmt) == SQLITE_ROW {
+            version = sqlite3_column_int(stmt, 0)
+        } else {
+            version = 0
+        }
+        sqlite3_finalize(stmt)
+        guard version < 2 else { return }
+
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil) == SQLITE_OK else {
+            return
+        }
+        let updated = sqlite3_exec(db, "UPDATE codex_file_cache SET mtime_ms = -1, file_size = -1;", nil, nil, nil) == SQLITE_OK
+        let bumped = updated && sqlite3_exec(db, "PRAGMA user_version = 2;", nil, nil, nil) == SQLITE_OK
+        sqlite3_exec(db, bumped ? "COMMIT;" : "ROLLBACK;", nil, nil, nil)
     }
 
     private struct MigratedCodexRow {

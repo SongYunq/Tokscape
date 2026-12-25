@@ -1,8 +1,8 @@
 import Foundation
 
 public enum CodexTranscriptFastScanner {
+    private static let tokenUsageRecordNeedle: [UInt8] = Array("token_usage_record".utf8)
     private static let tokenCountNeedle: [UInt8] = Array("token_count".utf8)
-    private static let utcTimeZone = TimeZone(secondsFromGMT: 0)!
 
     public static func scan(url: URL, timeZone: TimeZone = .current) -> CodexFileSummary? {
         guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else {
@@ -19,12 +19,51 @@ public enum CodexTranscriptFastScanner {
         var totalTokens: Int64 = 0
 
         var prevTotalKey: (Int64, Int64, Int64, Int64)? = nil
+        var seenTokenUsageRecord = false
+        var seenResponseIDs: Set<String> = []
         let decoder = JSONDecoder()
 
         var lastUTCDayIdx: Int64 = Int64.min
         var lastUTCDayStr: String = ""
         var lastLocalDayIdx: Int64 = Int64.min
         var lastLocalDayStr: String = ""
+
+        func recordStep(usage: CodexUsage, ts: TimeInterval) {
+            let inp = max(0, usage.inputTokens ?? 0)
+            let cached = max(0, usage.cachedInputTokens ?? 0)
+            let out = max(0, usage.outputTokens ?? 0)
+            let stepTotal = max(0, usage.totalTokens ?? (inp + out))
+            guard stepTotal > 0 else { return }
+
+            totalInput += inp
+            totalCached += cached
+            totalOutput += out
+            totalTokens += stepTotal
+
+            let utcDayIdx = Int64(floor(ts / 86_400.0))
+            let utcStr: String
+            if utcDayIdx == lastUTCDayIdx {
+                utcStr = lastUTCDayStr
+            } else {
+                utcStr = DateKeyHelper.dateString(fromDayNumber: utcDayIdx)
+                lastUTCDayIdx = utcDayIdx
+                lastUTCDayStr = utcStr
+            }
+
+            let offset = TimeInterval(timeZone.secondsFromGMT(for: Date(timeIntervalSince1970: ts)))
+            let localDayIdx = Int64(floor((ts + offset) / 86_400.0))
+            let localStr: String
+            if localDayIdx == lastLocalDayIdx {
+                localStr = lastLocalDayStr
+            } else {
+                localStr = DateKeyHelper.dateString(fromDayNumber: localDayIdx)
+                lastLocalDayIdx = localDayIdx
+                lastLocalDayStr = localStr
+            }
+
+            let key = "\(utcStr)|\(localStr)"
+            splitDaily[key, default: 0] += stepTotal
+        }
 
         data.withUnsafeBytes { rawBuf in
             guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
@@ -39,67 +78,47 @@ public enum CodexTranscriptFastScanner {
                 let lineLen = lineEnd - lineStart
                 if lineLen > 24 {
                     let lineBuf = UnsafeBufferPointer(start: base + lineStart, count: lineLen)
-                    if containsTokenCount(lineBuf) {
+                    let mayBeUsageRecord = containsNeedle(lineBuf, needle: tokenUsageRecordNeedle)
+                    let mayBeTokenCount = !mayBeUsageRecord && containsNeedle(lineBuf, needle: tokenCountNeedle)
+                    if mayBeUsageRecord || mayBeTokenCount {
                         let lineData = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: base + lineStart),
                                             count: lineLen,
                                             deallocator: .none)
                         if let event = try? decoder.decode(CodexLineEvent.self, from: lineData),
-                           event.type == "event_msg",
                            let payload = event.payload,
-                           payload.type == "token_count",
-                           let info = payload.info,
                            let tsStr = event.timestamp,
                            let ts = DateKeyHelper.parseRFC3339Seconds(tsStr) {
-                            let ttu = info.totalTokenUsage
-                            let curKey = (
-                                ttu?.inputTokens ?? 0,
-                                ttu?.cachedInputTokens ?? 0,
-                                ttu?.outputTokens ?? 0,
-                                ttu?.totalTokens ?? 0
-                            )
-                            // Skip consecutive duplicate token_count events (same cumulative tuple).
-                            if let prev = prevTotalKey, prev == curKey {
-                                lineStart = lineEnd + 1
-                                continue
-                            }
-                            prevTotalKey = curKey
-
-                            // Always accumulate last_token_usage (never first total_token_usage)
-                            // so forked sessions do not double-count inherited parent history.
-                            if let last = info.lastTokenUsage {
-                                let inp = max(0, last.inputTokens ?? 0)
-                                let cached = max(0, last.cachedInputTokens ?? 0)
-                                let out = max(0, last.outputTokens ?? 0)
-                                let stepTotal = max(0, last.totalTokens ?? (inp + out))
-                                if stepTotal > 0 {
-                                    totalInput += inp
-                                    totalCached += cached
-                                    totalOutput += out
-                                    totalTokens += stepTotal
-
-                                    let utcDayIdx = Int64(floor(ts / 86_400.0))
-                                    let utcStr: String
-                                    if utcDayIdx == lastUTCDayIdx {
-                                        utcStr = lastUTCDayStr
-                                    } else {
-                                        utcStr = DateKeyHelper.dateString(fromDayNumber: utcDayIdx)
-                                        lastUTCDayIdx = utcDayIdx
-                                        lastUTCDayStr = utcStr
+                            if event.type == "token_usage_record", let usage = payload.usage {
+                                if let rid = payload.responseId, !rid.isEmpty {
+                                    if !seenResponseIDs.insert(rid).inserted {
+                                        lineStart = lineEnd + 1
+                                        continue
                                     }
+                                }
+                                seenTokenUsageRecord = true
+                                recordStep(usage: usage, ts: ts)
+                            } else if !seenTokenUsageRecord,
+                                      event.type == "event_msg",
+                                      payload.type == "token_count",
+                                      let info = payload.info {
+                                let ttu = info.totalTokenUsage
+                                let curKey = (
+                                    ttu?.inputTokens ?? 0,
+                                    ttu?.cachedInputTokens ?? 0,
+                                    ttu?.outputTokens ?? 0,
+                                    ttu?.totalTokens ?? 0
+                                )
+                                // Skip consecutive duplicate token_count events (same cumulative tuple).
+                                if let prev = prevTotalKey, prev == curKey {
+                                    lineStart = lineEnd + 1
+                                    continue
+                                }
+                                prevTotalKey = curKey
 
-                                    let offset = TimeInterval(timeZone.secondsFromGMT(for: Date(timeIntervalSince1970: ts)))
-                                    let localDayIdx = Int64(floor((ts + offset) / 86_400.0))
-                                    let localStr: String
-                                    if localDayIdx == lastLocalDayIdx {
-                                        localStr = lastLocalDayStr
-                                    } else {
-                                        localStr = DateKeyHelper.dateString(fromDayNumber: localDayIdx)
-                                        lastLocalDayIdx = localDayIdx
-                                        lastLocalDayStr = localStr
-                                    }
-
-                                    let key = "\(utcStr)|\(localStr)"
-                                    splitDaily[key, default: 0] += stepTotal
+                                // Always accumulate last_token_usage (never first total_token_usage)
+                                // so forked sessions do not double-count inherited parent history.
+                                if let last = info.lastTokenUsage {
+                                    recordStep(usage: last, ts: ts)
                                 }
                             }
                         }
@@ -119,19 +138,19 @@ public enum CodexTranscriptFastScanner {
     }
 
     @inline(__always)
-    private static func containsTokenCount(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+    private static func containsNeedle(_ bytes: UnsafeBufferPointer<UInt8>, needle: [UInt8]) -> Bool {
         let n = bytes.count
-        let m = tokenCountNeedle.count
+        let m = needle.count
         guard n >= m else { return false }
         let limit = n - m
-        let first = tokenCountNeedle[0]
+        let first = needle[0]
         var i = 0
         while i <= limit {
             if bytes[i] == first {
                 var matched = true
                 var j = 1
                 while j < m {
-                    if bytes[i + j] != tokenCountNeedle[j] {
+                    if bytes[i + j] != needle[j] {
                         matched = false
                         break
                     }
@@ -153,6 +172,15 @@ public enum CodexTranscriptFastScanner {
     private struct CodexPayload: Decodable {
         let type: String?
         let info: CodexTokenInfo?
+        let responseId: String?
+        let usage: CodexUsage?
+
+        enum CodingKeys: String, CodingKey {
+            case type
+            case info
+            case responseId = "response_id"
+            case usage
+        }
     }
 
     private struct CodexTokenInfo: Decodable {

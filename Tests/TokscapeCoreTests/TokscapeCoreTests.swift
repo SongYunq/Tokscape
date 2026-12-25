@@ -534,6 +534,7 @@ final class TokscapeCoreTests: XCTestCase {
             '\(archivedPath)', '\(archivedPath)', 2000, 900, 'Asia/Shanghai',
             200, 30, 50, 250, '{"2026-12-20|2026-12-20":250}'
         );
+        PRAGMA user_version = 2;
         """
         XCTAssertEqual(sqlite3_exec(db, setupSQL, nil, nil, nil), SQLITE_OK)
         sqlite3_close(db)
@@ -547,5 +548,110 @@ final class TokscapeCoreTests: XCTestCase {
         XCTAssertEqual(migrated.path, archivedPath)
         XCTAssertEqual(migrated.mtimeMs, 2000)
         XCTAssertEqual(migrated.fileSize, 900)
+    }
+
+    func testCodexScannerHybridTokenUsageRecordCapturesCompactionAndLegacyTurns() {
+        let jsonl = """
+        {"timestamp":"2026-08-10T10:00:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":900,"cached_input_tokens":200,"output_tokens":100,"total_tokens":1000},"last_token_usage":{"input_tokens":900,"cached_input_tokens":200,"output_tokens":100,"total_tokens":1000}}}}
+        {"timestamp":"2026-12-20T15:55:00.000Z","type":"token_usage_record","payload":{"response_id":"resp-1","usage":{"input_tokens":1800,"cached_input_tokens":1000,"output_tokens":200,"total_tokens":2000}}}
+        {"timestamp":"2026-12-20T15:55:01.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":2700,"cached_input_tokens":1200,"output_tokens":300,"total_tokens":3000},"last_token_usage":{"input_tokens":1800,"cached_input_tokens":1000,"output_tokens":200,"total_tokens":2000}}}}
+        {"timestamp":"2026-12-20T15:55:02.000Z","type":"token_usage_record","payload":{"response_id":"resp-1","usage":{"input_tokens":1800,"cached_input_tokens":1000,"output_tokens":200,"total_tokens":2000}}}
+        {"timestamp":"2026-12-20T17:10:00.000Z","type":"token_usage_record","payload":{"response_id":"resp-compact","usage":{"input_tokens":4500,"cached_input_tokens":3000,"output_tokens":500,"total_tokens":5000}}}
+        """
+
+        let summary = CodexTranscriptFastScanner.scan(data: Data(jsonl.utf8), timeZone: shanghaiTZ)
+        XCTAssertEqual(summary.totalTokens, 8000)
+        XCTAssertEqual(summary.inputTokens, 7200)
+        XCTAssertEqual(summary.cachedInputTokens, 4200)
+        XCTAssertEqual(summary.outputTokens, 800)
+        XCTAssertEqual(summary.splitDailyTokens["2026-08-10|2026-08-10"], 1000)
+        XCTAssertEqual(summary.splitDailyTokens["2026-12-20|2026-12-20"], 2000)
+        XCTAssertEqual(summary.splitDailyTokens["2026-12-20|2026-12-21"], 5000)
+    }
+
+    func testCodexScannerUpgradeVersionInvalidatesMetadataWithoutLosingDeletedLedger() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tokscape-codex-upgrade-\(UUID().uuidString)", isDirectory: true)
+        let sessionDir = tempRoot.appendingPathComponent("sessions/2026/12/20", isDirectory: true)
+        try FileManager.default.createDirectory(at: sessionDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let id1 = "01a29391-3416-7160-894d-015c3d1576c3"
+        let id2 = "01a29391-3416-7160-894d-015c3d1576c9"
+        let liveFile = sessionDir.appendingPathComponent("rollout-2026-12-20T10-00-00-\(id1).jsonl")
+        let jsonl = """
+        {"timestamp":"2026-12-20T10:00:00.000Z","type":"token_usage_record","payload":{"response_id":"resp-a","usage":{"input_tokens":180,"cached_input_tokens":50,"output_tokens":20,"total_tokens":200}}}
+        {"timestamp":"2026-12-20T10:00:01.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":180,"cached_input_tokens":50,"output_tokens":20,"total_tokens":200},"last_token_usage":{"input_tokens":180,"cached_input_tokens":50,"output_tokens":20,"total_tokens":200}}}}
+        {"timestamp":"2026-12-20T10:05:00.000Z","type":"token_usage_record","payload":{"response_id":"resp-compact","usage":{"input_tokens":450,"cached_input_tokens":200,"output_tokens":50,"total_tokens":500}}}
+        """
+        try jsonl.write(to: liveFile, atomically: true, encoding: .utf8)
+
+        let attrs = try liveFile.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+        let mtimeMs = Int64((attrs.contentModificationDate?.timeIntervalSince1970 ?? 0) * 1000.0)
+        let fileSize = Int64(attrs.fileSize ?? 0)
+
+        let dbURL = tempRoot.appendingPathComponent("cache.sqlite")
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil), SQLITE_OK)
+        let setupSQL = """
+        CREATE TABLE codex_file_cache (
+            file_key TEXT PRIMARY KEY,
+            path TEXT NOT NULL,
+            mtime_ms INTEGER NOT NULL,
+            file_size INTEGER NOT NULL,
+            tz_id TEXT NOT NULL,
+            input_tokens INTEGER NOT NULL,
+            cached_input_tokens INTEGER NOT NULL,
+            output_tokens INTEGER NOT NULL,
+            total_tokens INTEGER NOT NULL,
+            split_daily_json TEXT NOT NULL
+        );
+        INSERT INTO codex_file_cache VALUES (
+            '\(id1)', '\(liveFile.path)', \(mtimeMs), \(fileSize), 'Asia/Shanghai',
+            180, 50, 20, 200, '{"2026-12-20|2026-12-20":200}'
+        );
+        INSERT INTO codex_file_cache VALUES (
+            '\(id2)', '/deleted/rollout-\(id2).jsonl', 1000, 500, 'Asia/Shanghai',
+            250, 50, 50, 300, '{"2026-12-19|2026-12-19":300}'
+        );
+        """
+        XCTAssertEqual(sqlite3_exec(db, setupSQL, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(db)
+
+        // Opening UsageCacheStore must bump user_version to 2 and invalidate metadata while preserving deleted rows.
+        let cache = UsageCacheStore(databaseURL: dbURL)
+        let collector = CodexLocalCollector(codexHomeURL: tempRoot, timeZone: shanghaiTZ)
+        let summary = await collector.collect(cache: cache)
+        XCTAssertEqual(summary.sessionCount, 2)
+        XCTAssertEqual(summary.totalTokens, 1000) // id1 re-scanned (700) + deleted id2 retained (300)
+
+        var checkDB: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(dbURL.path, &checkDB, SQLITE_OPEN_READONLY, nil), SQLITE_OK)
+        var stmt: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(checkDB, "PRAGMA user_version;", -1, &stmt, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_step(stmt), SQLITE_ROW)
+        XCTAssertEqual(sqlite3_column_int(stmt, 0), 2)
+        sqlite3_finalize(stmt)
+        sqlite3_close(checkDB)
+    }
+
+    func testAGYScannerFallbackTimestampWhenCreatedAtMissing() {
+        let jsonlInherit = """
+        {"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-19T16:30:00Z"}
+        {"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","model":"gemini-4-neon-xhigh","input_tokens":100,"cache_read_tokens":200,"output_tokens":50}
+        """
+        let s1 = AGYTranscriptFastScanner.scan(data: Data(jsonlInherit.utf8), timeZone: shanghaiTZ)
+        XCTAssertEqual(s1.totalTokens, 350)
+        XCTAssertEqual(s1.dailyTokens["2026-12-20"], 350)
+        XCTAssertEqual(s1.dailyTokens.values.reduce(0, +), s1.totalTokens)
+
+        let jsonlNoTs = """
+        {"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","model":"gemini-4-neon-xhigh","input_tokens":400,"cache_read_tokens":500,"output_tokens":100}
+        """
+        let fallback = DateKeyHelper.parseRFC3339Seconds("2026-12-21T02:00:00+08:00")!
+        let s2 = AGYTranscriptFastScanner.scan(data: Data(jsonlNoTs.utf8), timeZone: shanghaiTZ, fallbackTimestamp: fallback)
+        XCTAssertEqual(s2.totalTokens, 1000)
+        XCTAssertEqual(s2.dailyTokens["2026-12-21"], 1000)
+        XCTAssertEqual(s2.dailyTokens.values.reduce(0, +), s2.totalTokens)
     }
 }

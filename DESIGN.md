@@ -54,7 +54,7 @@ flowchart LR
   - `~/.gemini/antigravity-cli/brain`
   - `~/.gemini/antigravity-ide/brain`
   - 目标文件：`<convId>/.system_generated/logs/transcript.jsonl`
-- **解析方式**：`Data(contentsOf:options:.mappedIfSafe)` 内存映射 + `AGYTranscriptFastScanner` 顶层 JSON（`depth == 1`）字节级扫描，直接跳过庞大的 `content` / `thinking` 字符串，避免嵌套字段误算与多余堆分配。
+- **解析方式**：`Data(contentsOf:options:.mappedIfSafe)` 内存映射 + `AGYTranscriptFastScanner` 顶层 JSON（`depth == 1`）字节级扫描，直接跳过庞大的 `content` / `thinking` 字符串，避免嵌套字段误算与多余堆分配；若某行缺失 `created_at`，自动回退至上一条有效时间戳或文件 `mtime` 归日，避免日桶之和与总量脱节。
 - **Token 统计口径**：`cache_read_tokens` 不包含在 `input_tokens` 内，因此单步总量为：
   `input_tokens + cache_read_tokens + output_tokens`
 - **最长任务用时口径**：按 `USER_INPUT` 切分轮次；相邻记录间隔 `> 600` 秒（10 分钟）视为电脑休眠或等待确认，自动断段不计入活跃耗时。
@@ -66,7 +66,7 @@ flowchart LR
 - **远端接口（对账补差员）**：`GET https://chatgpt.com/backend-api/wham/profiles/me`（超时 15 秒，自动刷新节流 **60 秒**，手动刷新防抖 **3 秒**）。远端仅负责把每日桶通过 `MAX(旧值, 新值)` 写入 `remote_tokens`——哪天官网更全（网页端、Codex Cloud、DOT）就自动补进本地账本；即使未来超过 365 天官网滑窗丢弃旧日期，或离线 / `401/403` / 接口异常，账本历史一天不丢。
 - **本地 Codex 日志采集（`CodexLocalCollector` + `CodexTranscriptFastScanner`）**：
   - 递归扫描 `$CODEX_HOME/sessions/**/*.jsonl` 与 `archived_sessions/**/*.jsonl`，通过 SQLite `codex_file_cache` 按 `(mtime_ms, file_size, tz_id)` 增量缓存并采用**只增不减账本模式**；以会话 UUID（或退化文件名）规范键去重，`sessions/` 归档移动到 `archived_sessions/` 零重算，并自动将历史全路径键幂等迁移为规范键。删除本地侧边对话或 Codex 自动清理旧文件均不扣减账本（文件截断同样保留高水位汇总）；
-  - 快速预筛含 `token_count` 的日志行，按 `total_token_usage` 四元组跳过连续重复事件，且仅累加 `last_token_usage.total_tokens`（避免 Fork 会话重复计入父会话历史），按 UTC 日期写入 `local_tokens = MAX(旧值, 新值)`。
+  - **混合解析防漏记**：优先按 `token_usage_record`（含唯一 `response_id` 去重，完整覆盖上下文压缩请求与 Fork 新增消耗）累加 `payload.usage`；仅在文件尚无 `token_usage_record` 的早期段落沿用 `event_msg.token_count` 四元组去重 + `last_token_usage.total_tokens` 增量累加，按 UTC 日期写入 `local_tokens = MAX(旧值, 新值)`；旧库升级时通过 `PRAGMA user_version = 2` 一次性失效现存文件元数据触发重扫（不删除已留存的历史记录）。
 - **跨零点本地日期守恒平移**：账本入账严格按 UTC 分列防双算；展示投影阶段遍历 `codex_file_cache` 中所有 `utcDay != localDay` 的条目，用每个 `utcDay` 独立的初始预算将跨零点本地用量（如北京时间 `00:00–07:59`）守恒平移到对应本地日期，次日不会回跳且全历史总和严格守恒。
 - **旧缓存平滑升级**：首次升级且 `chatgpt_daily_ledger` 为空时，自动从旧 `provider_snapshot_cache` 的纯 UTC 键 `chatgpt_remote` 一次性种子写入每日账本与元数据（不读取已平移的 `chatgpt` 展示快照），离线升级也能立即呈现完整历史。
 
