@@ -33,34 +33,39 @@ public struct AGYCollector: Sendable {
         referenceDate: Date = Date()
     ) async -> ProviderSnapshot {
         let discovered = discoverTranscriptFiles()
-        if discovered.isEmpty {
-            await cache.pruneAGYEntries(keeping: [])
+        let cachedEntries = await cache.loadAGYFileEntries()
+
+        if discovered.isEmpty && cachedEntries.isEmpty {
             let note = "未在本地找到 Antigravity 会话日志"
             let empty = ProviderSnapshot.empty(source: .agy, statusNote: note)
             await cache.saveSnapshot(empty)
             return empty
         }
 
-        let cachedEntries = await cache.loadAGYFileEntries()
-        var resolvedSummaries: [AGYFileSummary] = []
-        resolvedSummaries.reserveCapacity(discovered.count)
+        var summariesByID: [String: AGYFileSummary] = [:]
+        summariesByID.reserveCapacity(max(discovered.count, cachedEntries.count))
+        for (convID, entry) in cachedEntries {
+            summariesByID[convID] = entry.summary
+        }
+
+        let activeIDs = Set(discovered.map(\.convID))
+        let retainedCount = cachedEntries.keys.filter { !activeIDs.contains($0) }.count
 
         var toParse: [DiscoveredFile] = []
         for file in discovered {
             if let hit = cachedEntries[file.convID],
                hit.mtimeMs == file.mtimeMs,
                hit.fileSize == file.fileSize {
-                resolvedSummaries.append(hit.summary)
-            } else {
-                toParse.append(file)
+                continue
             }
+            toParse.append(file)
         }
 
         if !toParse.isEmpty {
             let tz = self.timeZone
             let maxConcurrency = max(2, ProcessInfo.processInfo.activeProcessorCount)
-            var newlyParsed: [AGYCacheEntry] = []
-            newlyParsed.reserveCapacity(toParse.count)
+            var toUpsert: [AGYCacheEntry] = []
+            toUpsert.reserveCapacity(toParse.count)
 
             await withTaskGroup(of: AGYCacheEntry?.self) { group in
                 var iterator = toParse.makeIterator()
@@ -88,20 +93,30 @@ public struct AGYCollector: Sendable {
 
                 for await entry in group {
                     if let entry {
-                        newlyParsed.append(entry)
-                        resolvedSummaries.append(entry.summary)
+                        if let existing = cachedEntries[entry.convID],
+                           entry.summary.totalTokens < existing.summary.totalTokens {
+                            // Keep high-watermark summary while advancing metadata to avoid re-scanning truncated files.
+                            toUpsert.append(AGYCacheEntry(
+                                convID: entry.convID,
+                                path: entry.path,
+                                mtimeMs: entry.mtimeMs,
+                                fileSize: entry.fileSize,
+                                summary: existing.summary
+                            ))
+                            summariesByID[entry.convID] = existing.summary
+                        } else {
+                            toUpsert.append(entry)
+                            summariesByID[entry.convID] = entry.summary
+                        }
                     }
                     enqueueNext()
                 }
             }
 
-            if !newlyParsed.isEmpty {
-                await cache.upsertAGYFileEntries(newlyParsed)
+            if !toUpsert.isEmpty {
+                await cache.upsertAGYFileEntries(toUpsert)
             }
         }
-
-        let activeIDs = Set(discovered.map(\.convID))
-        await cache.pruneAGYEntries(keeping: activeIDs)
 
         var dailyMap: [String: Int64] = [:]
         var modelsMap: [String: AGYModelAccumulator] = [:]
@@ -110,7 +125,7 @@ public struct AGYCollector: Sendable {
         var totalOutput: Int64 = 0
         var longestTurnSec = 0
 
-        for summary in resolvedSummaries {
+        for summary in summariesByID.values {
             totalInput += summary.inputTokens
             totalCacheRead += summary.cacheReadTokens
             totalOutput += summary.outputTokens
@@ -147,13 +162,24 @@ public struct AGYCollector: Sendable {
                 return lhs.steps > rhs.steps
             }
 
+        let statusNote: String?
+        if !toParse.isEmpty && retainedCount > 0 {
+            statusNote = "已增量更新 \(toParse.count) 个会话 · 账本保留 \(retainedCount) 个已删会话"
+        } else if !toParse.isEmpty {
+            statusNote = "已增量更新 \(toParse.count) 个会话"
+        } else if retainedCount > 0 {
+            statusNote = "账本已保留 \(retainedCount) 个已删会话"
+        } else {
+            statusNote = nil
+        }
+
         let lifetimeTokens = totalInput + totalCacheRead + totalOutput
         let snapshot = Aggregator.buildSingleSourceSnapshot(
             source: .agy,
             lifetimeTokens: lifetimeTokens,
             dailyMap: dailyMap,
             longestRunningTurnSec: longestTurnSec,
-            totalThreads: discovered.count,
+            totalThreads: summariesByID.count,
             inputTokens: totalInput,
             cacheReadTokens: totalCacheRead,
             outputTokens: totalOutput,
@@ -161,7 +187,7 @@ public struct AGYCollector: Sendable {
             fetchedAt: referenceDate,
             referenceDate: referenceDate,
             timeZone: timeZone,
-            statusNote: toParse.isEmpty ? nil : "已增量更新 \(toParse.count) 个会话"
+            statusNote: statusNote
         )
 
         await cache.saveSnapshot(snapshot)

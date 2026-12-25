@@ -44,7 +44,7 @@ flowchart LR
 | `Package.swift` | SwiftPM 工程配置（`swift-tools-version: 6.2`，`platforms: [.macOS(.v26)]`），仅链接系统 `sqlite3` |
 | `Sources/TokscapeCore/` | 领域模型、大数/时长/日期格式化、SQLite 缓存、双源采集器、聚合引擎、图表数值辅助（`ChartSeriesHelper`）与服务门面 |
 | `Sources/TokscapeApp/` | macOS 窗口入口、菜单快捷键、`UsageViewModel` 与全部 SwiftUI / Canvas 视图 |
-| `Tests/TokscapeCoreTests/` | 核心模块单元测试（格式化、字节扫描防误算、休眠间隔切分、接口解码、合并口径、缓存增量与清理、图表辅助函数） |
+| `Tests/TokscapeCoreTests/` | 核心模块单元测试（格式化、字节扫描防误算、休眠间隔切分、接口解码、合并口径、只增不减账本、规范键迁移校验、图表辅助函数） |
 | `scripts/build_app.sh` | 编译 Release 产物、生成 `Info.plist`、组装并本地 ad-hoc 签名 `build/Tokscape.app` |
 
 ---
@@ -61,7 +61,7 @@ flowchart LR
 - **Token 统计口径**：`cache_read_tokens` 不包含在 `input_tokens` 内，因此单步总量为：
   `input_tokens + cache_read_tokens + output_tokens`
 - **最长任务用时口径**：按 `USER_INPUT` 切分轮次；相邻记录间隔 `> 600` 秒（10 分钟）视为电脑休眠或等待确认，自动断段不计入活跃耗时。
-- **增量缓存**：`UsageCacheStore` 内的 `agy_file_cache` 表以 `(mtime_ms, file_size)` 判断是否复用旧汇总；每次扫描自动清理已删除会话的缓存行。并发解析使用 Swift `TaskGroup`（受 CPU 核数约束）。
+- **只增不减本地账本**：`UsageCacheStore` 内的 `agy_file_cache` 表以 `(mtime_ms, file_size)` 判断是否复用旧汇总，并发解析使用 Swift `TaskGroup`（受 CPU 核数约束）。主对话、侧边对话与子代理一经扫入 SQLite 即**永久留存**——后续删除本地目录或文件被截断缩容均不扣减历史总量（仅保留高水位汇总并推进元数据）；当存在已删留存会话时，顶部状态文案会提示账本留存数量。
 
 ### 3.2 ChatGPT（官网底座 + 本机 Codex 实时双校验）
 - **凭证来源**：优先 `$CODEX_HOME/auth.json`，否则 `~/.codex/auth.json`，仅在内存中读取 `tokens.access_token` 与 `tokens.account_id`。
@@ -71,7 +71,7 @@ flowchart LR
   - `originator: Codex Desktop`
 - **读取字段**：`stats` 下的 `lifetime_tokens`、`peak_daily_tokens`、`current_streak_days`、`longest_streak_days`、`total_threads`、`longest_running_turn_sec`、`daily_usage_buckets`、`weekly_usage_buckets`、`cumulative_daily_usage_buckets`，以及 `metadata.stats_as_of`。
 - **本地实时双校验（`CodexLocalCollector` + `CodexTranscriptFastScanner`）**：
-  - 递归扫描 `$CODEX_HOME/sessions/**/*.jsonl` 与 `archived_sessions/**/*.jsonl`，通过 SQLite `codex_file_cache` 按 `(mtime_ms, file_size, tz_id)` 增量缓存；
+  - 递归扫描 `$CODEX_HOME/sessions/**/*.jsonl` 与 `archived_sessions/**/*.jsonl`，通过 SQLite `codex_file_cache` 按 `(mtime_ms, file_size, tz_id)` 增量缓存并采用**只增不减账本模式**；以会话 UUID（或退化文件名）规范键去重，`sessions/` 归档移动到 `archived_sessions/` 零重算，并自动将历史全路径键幂等迁移为规范键。删除本地侧边对话或 Codex 自动清理旧文件均不扣减账本（文件截断同样保留高水位汇总），兜住官网延迟窗口期的数据缺口；
   - 快速预筛含 `token_count` 的日志行，按 `total_token_usage` 四元组跳过连续重复事件，且仅累加 `last_token_usage.total_tokens`（避免 Fork 会话重复计入父会话历史）；
   - **UTC 日校验取大值**：每个 UTC 日期取 `max(官网值, 本地值)`。官网更高时严格保留官网（覆盖网页端、Codex Cloud、DOT 等多端）；官网批处理滞后导致本地更高时，自动补齐差额 `delta = 本地值 - 官网值` 并同步重算总量、峰值、周桶、累计曲线与连续天数；
   - **本机今日时区守恒对齐**：对落在前一个 UTC 日、但属于本机今日（如北京时间 `00:00–07:59`）的本机用量，从对应 UTC 日守恒转移至本机今日，确保凌晨使用也能实时点亮今日用量与热力图最后一格且总量严格守恒。

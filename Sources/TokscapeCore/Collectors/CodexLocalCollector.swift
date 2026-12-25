@@ -51,6 +51,57 @@ public struct CodexLocalCollector: Sendable {
         self.timeZone = timeZone
     }
 
+    public static func canonicalFileKey(for url: URL) -> String {
+        canonicalFileKey(forPath: url.path)
+    }
+
+    public static func canonicalFileKey(forPath path: String) -> String {
+        let filename: String
+        if let slash = path.lastIndex(of: "/") {
+            filename = String(path[path.index(after: slash)...])
+        } else {
+            filename = path
+        }
+
+        let stem: String
+        if filename.lowercased().hasSuffix(".jsonl") {
+            stem = String(filename.dropLast(6))
+        } else {
+            stem = filename
+        }
+
+        let bytes = Array(stem.utf8)
+        if bytes.count >= 36 {
+            let uuidStart = bytes.count - 36
+            let hasValidBoundary = uuidStart == 0 ||
+                bytes[uuidStart - 1] == 0x2D || // '-'
+                bytes[uuidStart - 1] == 0x5F || // '_'
+                bytes[uuidStart - 1] == 0x2E    // '.'
+            if hasValidBoundary && isUUIDASCII(bytes, startingAt: uuidStart) {
+                return String(decoding: bytes[uuidStart...], as: UTF8.self).lowercased()
+            }
+        }
+
+        return filename
+    }
+
+    @inline(__always)
+    private static func isUUIDASCII(_ bytes: [UInt8], startingAt start: Int) -> Bool {
+        // Canonical 8-4-4-4-12 layout (36 bytes total)
+        for offset in 0..<36 {
+            let b = bytes[start + offset]
+            if offset == 8 || offset == 13 || offset == 18 || offset == 23 {
+                if b != 0x2D { return false } // '-'
+            } else {
+                let isHex = (b >= 0x30 && b <= 0x39) || // 0-9
+                    (b >= 0x41 && b <= 0x46) ||         // A-F
+                    (b >= 0x61 && b <= 0x66)            // a-f
+                if !isHex { return false }
+            }
+        }
+        return true
+    }
+
     private struct DiscoveredFile: Sendable {
         let fileKey: String
         let url: URL
@@ -60,16 +111,19 @@ public struct CodexLocalCollector: Sendable {
 
     public func collect(cache: UsageCacheStore) async -> CodexLocalSummary {
         let discovered = discoverSessionFiles()
-        if discovered.isEmpty {
-            await cache.pruneCodexEntries(keeping: [])
+        let cachedEntries = await cache.loadCodexFileEntries()
+
+        if discovered.isEmpty && cachedEntries.isEmpty {
             return .empty
         }
 
-        let cachedEntries = await cache.loadCodexFileEntries()
         let tzID = timeZone.identifier
 
-        var resolvedSummaries: [CodexFileSummary] = []
-        resolvedSummaries.reserveCapacity(discovered.count)
+        var summariesByKey: [String: CodexFileSummary] = [:]
+        summariesByKey.reserveCapacity(max(discovered.count, cachedEntries.count))
+        for (key, entry) in cachedEntries {
+            summariesByKey[key] = entry.summary
+        }
 
         var toParse: [DiscoveredFile] = []
         for file in discovered {
@@ -77,17 +131,16 @@ public struct CodexLocalCollector: Sendable {
                hit.mtimeMs == file.mtimeMs,
                hit.fileSize == file.fileSize,
                hit.timeZoneID == tzID {
-                resolvedSummaries.append(hit.summary)
-            } else {
-                toParse.append(file)
+                continue
             }
+            toParse.append(file)
         }
 
         if !toParse.isEmpty {
             let tz = self.timeZone
             let maxConcurrency = max(2, ProcessInfo.processInfo.activeProcessorCount)
-            var newlyParsed: [CodexCacheEntry] = []
-            newlyParsed.reserveCapacity(toParse.count)
+            var toUpsert: [CodexCacheEntry] = []
+            toUpsert.reserveCapacity(toParse.count)
 
             await withTaskGroup(of: CodexCacheEntry?.self) { group in
                 var iterator = toParse.makeIterator()
@@ -116,20 +169,31 @@ public struct CodexLocalCollector: Sendable {
 
                 for await entry in group {
                     if let entry {
-                        newlyParsed.append(entry)
-                        resolvedSummaries.append(entry.summary)
+                        if let existing = cachedEntries[entry.fileKey],
+                           entry.summary.totalTokens < existing.summary.totalTokens {
+                            // Keep high-watermark summary while advancing metadata to avoid re-scanning truncated files.
+                            toUpsert.append(CodexCacheEntry(
+                                fileKey: entry.fileKey,
+                                path: entry.path,
+                                mtimeMs: entry.mtimeMs,
+                                fileSize: entry.fileSize,
+                                timeZoneID: existing.timeZoneID,
+                                summary: existing.summary
+                            ))
+                            summariesByKey[entry.fileKey] = existing.summary
+                        } else {
+                            toUpsert.append(entry)
+                            summariesByKey[entry.fileKey] = entry.summary
+                        }
                     }
                     enqueueNext()
                 }
             }
 
-            if !newlyParsed.isEmpty {
-                await cache.upsertCodexFileEntries(newlyParsed)
+            if !toUpsert.isEmpty {
+                await cache.upsertCodexFileEntries(toUpsert)
             }
         }
-
-        let activeKeys = Set(discovered.map(\.fileKey))
-        await cache.pruneCodexEntries(keeping: activeKeys)
 
         var splitDaily: [String: Int64] = [:]
         var dailyUTC: [String: Int64] = [:]
@@ -138,7 +202,7 @@ public struct CodexLocalCollector: Sendable {
         var totalOutput: Int64 = 0
         var totalTokens: Int64 = 0
 
-        for summary in resolvedSummaries {
+        for summary in summariesByKey.values {
             totalInput += summary.inputTokens
             totalCached += summary.cachedInputTokens
             totalOutput += summary.outputTokens
@@ -155,7 +219,7 @@ public struct CodexLocalCollector: Sendable {
         return CodexLocalSummary(
             splitDailyTokens: splitDaily,
             dailyTokensUTC: dailyUTC,
-            sessionCount: discovered.count,
+            sessionCount: summariesByKey.count,
             inputTokens: totalInput,
             cachedInputTokens: totalCached,
             outputTokens: totalOutput,
@@ -190,13 +254,22 @@ public struct CodexLocalCollector: Sendable {
 
                 let mtimeMs = Int64((values.contentModificationDate?.timeIntervalSince1970 ?? 0) * 1000.0)
                 let fileSize = Int64(values.fileSize ?? 0)
-                let key = fileURL.standardizedFileURL.path
-                byKey[key] = DiscoveredFile(
+                let key = Self.canonicalFileKey(for: fileURL)
+                let candidate = DiscoveredFile(
                     fileKey: key,
                     url: fileURL,
                     mtimeMs: mtimeMs,
                     fileSize: fileSize
                 )
+
+                if let existing = byKey[key] {
+                    if candidate.fileSize > existing.fileSize ||
+                        (candidate.fileSize == existing.fileSize && candidate.mtimeMs > existing.mtimeMs) {
+                        byKey[key] = candidate
+                    }
+                } else {
+                    byKey[key] = candidate
+                }
             }
         }
 

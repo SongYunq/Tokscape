@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import XCTest
 @testable import TokscapeCore
 
@@ -142,7 +143,7 @@ final class TokscapeCoreTests: XCTestCase {
         XCTAssertEqual(merged.dailyBuckets.first(where: { $0.date == "2026-12-18" })?.chatgptTokens, 90)
     }
 
-    func testSQLiteIncrementalCacheAndPrune() async throws {
+    func testAGYAppendOnlyLedgerRetainsDeletedAndTruncatedSessions() async throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("tokscape-test-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempRoot) }
@@ -177,12 +178,40 @@ final class TokscapeCoreTests: XCTestCase {
         XCTAssertEqual(snap3.lifetimeTokens, 500)
         XCTAssertNotNil(snap3.statusNote)
 
-        // Delete file -> prunes cache
-        try FileManager.default.removeItem(at: tempRoot.appendingPathComponent("brain/conv-1"))
+        // Truncate file -> monotonic guard preserves high-watermark 500 tokens
+        try line1.write(to: transcript, atomically: true, encoding: .utf8)
         let snap4 = await collector.collect(cache: cache)
-        XCTAssertEqual(snap4.lifetimeTokens, 0)
+        XCTAssertEqual(snap4.lifetimeTokens, 500)
+        XCTAssertEqual(snap4.totalThreads, 1)
+
+        // Add independent side-chat session (300 tokens)
+        let sideDir = brainRoot
+            .appendingPathComponent("side-1/.system_generated/logs", isDirectory: true)
+        try FileManager.default.createDirectory(at: sideDir, withIntermediateDirectories: true)
+        let sideTranscript = sideDir.appendingPathComponent("transcript.jsonl")
+        let sideLine = "{\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-19T09:00:00Z\"}\n{\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-19T09:01:00Z\",\"model\":\"gemini-4-neon-xhigh\",\"input_tokens\":150,\"cache_read_tokens\":100,\"output_tokens\":50}\n"
+        try sideLine.write(to: sideTranscript, atomically: true, encoding: .utf8)
+
+        let snap5 = await collector.collect(cache: cache)
+        XCTAssertEqual(snap5.lifetimeTokens, 800)
+        XCTAssertEqual(snap5.totalThreads, 2)
+
+        // Delete side-chat -> ledger retains its tokens and reports 1 retained deleted session
+        try FileManager.default.removeItem(at: tempRoot.appendingPathComponent("brain/side-1"))
+        let snap6 = await collector.collect(cache: cache)
+        XCTAssertEqual(snap6.lifetimeTokens, 800)
+        XCTAssertEqual(snap6.totalThreads, 2)
+        XCTAssertTrue(snap6.statusNote?.contains("账本") ?? false)
+        XCTAssertTrue(snap6.statusNote?.contains("1") ?? false)
+
+        // Delete remaining main session (discovered is now empty) -> ledger still retains all 2 sessions / 800 tokens
+        try FileManager.default.removeItem(at: tempRoot.appendingPathComponent("brain/conv-1"))
+        let snap7 = await collector.collect(cache: cache)
+        XCTAssertEqual(snap7.lifetimeTokens, 800)
+        XCTAssertEqual(snap7.totalThreads, 2)
+        XCTAssertTrue(snap7.statusNote?.contains("2") ?? false)
         let entries = await cache.loadAGYFileEntries()
-        XCTAssertTrue(entries.isEmpty)
+        XCTAssertEqual(entries.count, 2)
     }
 
     func testTotallyDisplayNameAndChartSeriesHelper() {
@@ -313,7 +342,7 @@ final class TokscapeCoreTests: XCTestCase {
         XCTAssertEqual(r2.dailyBuckets, r1.dailyBuckets)
     }
 
-    func testCodexLocalCollectorIncrementalCacheAndPrune() async throws {
+    func testCodexAppendOnlyLedgerRetainsDeletedAndDeduplicatesArchivedMoves() async throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("tokscape-codex-test-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempRoot) }
@@ -324,11 +353,20 @@ final class TokscapeCoreTests: XCTestCase {
         try FileManager.default.createDirectory(at: sessionDir, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: archivedDir, withIntermediateDirectories: true)
 
-        let f1 = sessionDir.appendingPathComponent("rollout-1.jsonl")
+        let id1 = "01a29391-3416-7160-894d-015c3d1576c3"
+        let id2 = "01a29391-3416-7160-894d-015c3d1576c4"
+        let f1Name = "rollout-2026-12-20T10-00-00-\(id1).jsonl"
+        let f2Name = "rollout-2026-12-20T11-00-00-\(id2).jsonl"
+
+        XCTAssertEqual(CodexLocalCollector.canonicalFileKey(forPath: "/tmp/sessions/\(f1Name)"), id1)
+        XCTAssertEqual(CodexLocalCollector.canonicalFileKey(forPath: "/tmp/archived_sessions/\(f1Name)"), id1)
+        XCTAssertEqual(CodexLocalCollector.canonicalFileKey(forPath: "/tmp/sessions/rollout-custom.jsonl"), "rollout-custom.jsonl")
+
+        let f1 = sessionDir.appendingPathComponent(f1Name)
         let line1 = "{\"timestamp\":\"2026-12-20T10:00:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":100,\"cached_input_tokens\":20,\"output_tokens\":10,\"total_tokens\":110},\"last_token_usage\":{\"input_tokens\":100,\"cached_input_tokens\":20,\"output_tokens\":10,\"total_tokens\":110}}}}\n"
         try line1.write(to: f1, atomically: true, encoding: .utf8)
 
-        let f2 = archivedDir.appendingPathComponent("rollout-2.jsonl")
+        let f2 = archivedDir.appendingPathComponent(f2Name)
         let line2 = "{\"timestamp\":\"2026-12-20T11:00:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":200,\"cached_input_tokens\":50,\"output_tokens\":25,\"total_tokens\":225},\"last_token_usage\":{\"input_tokens\":200,\"cached_input_tokens\":50,\"output_tokens\":25,\"total_tokens\":225}}}}\n"
         try line2.write(to: f2, atomically: true, encoding: .utf8)
 
@@ -340,19 +378,91 @@ final class TokscapeCoreTests: XCTestCase {
         XCTAssertEqual(s1.totalTokens, 335)
         XCTAssertEqual(s1.dailyTokensUTC["2026-12-20"], 335)
 
-        // Modify f1 -> incremental re-scan picks up updated total
+        // Modify f1 -> incremental re-scan picks up updated total (280 + 225 = 505)
         let line1Updated = line1 + "{\"timestamp\":\"2026-12-20T12:00:00Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":250,\"cached_input_tokens\":60,\"output_tokens\":30,\"total_tokens\":280},\"last_token_usage\":{\"input_tokens\":150,\"cached_input_tokens\":40,\"output_tokens\":20,\"total_tokens\":170}}}}\n"
         try line1Updated.write(to: f1, atomically: true, encoding: .utf8)
 
         let s2 = await collector.collect(cache: cache)
         XCTAssertEqual(s2.totalTokens, 505)
 
-        // Remove archived file -> pruned from cache
-        try FileManager.default.removeItem(at: f2)
+        // Move f1 from sessions/ to archived_sessions/ -> canonical UUID key prevents double counting
+        let f1Archived = archivedDir.appendingPathComponent(f1Name)
+        try FileManager.default.moveItem(at: f1, to: f1Archived)
         let s3 = await collector.collect(cache: cache)
-        XCTAssertEqual(s3.sessionCount, 1)
-        XCTAssertEqual(s3.totalTokens, 280)
+        XCTAssertEqual(s3.sessionCount, 2)
+        XCTAssertEqual(s3.totalTokens, 505)
+
+        // Truncate f1 -> monotonic guard retains high-watermark 280 for f1 (total remains 505)
+        try line1.write(to: f1Archived, atomically: true, encoding: .utf8)
+        let s4 = await collector.collect(cache: cache)
+        XCTAssertEqual(s4.sessionCount, 2)
+        XCTAssertEqual(s4.totalTokens, 505)
+
+        // Remove f2 -> ledger keeps both sessions and full 505 tokens
+        try FileManager.default.removeItem(at: f2)
+        let s5 = await collector.collect(cache: cache)
+        XCTAssertEqual(s5.sessionCount, 2)
+        XCTAssertEqual(s5.totalTokens, 505)
+
+        // Remove f1 too (discovered is empty) -> ledger still retains all 2 sessions / 505 tokens
+        try FileManager.default.removeItem(at: f1Archived)
+        let s6 = await collector.collect(cache: cache)
+        XCTAssertEqual(s6.sessionCount, 2)
+        XCTAssertEqual(s6.totalTokens, 505)
+        let entries = await cache.loadCodexFileEntries()
+        XCTAssertEqual(entries.count, 2)
+        XCTAssertNotNil(entries[id1])
+        XCTAssertNotNil(entries[id2])
+    }
+
+    func testCodexLegacyFullPathKeyMigrationDeduplicates() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tokscape-codex-mig-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let dbURL = tempRoot.appendingPathComponent("cache.sqlite")
+        let uuid = "01A29391-3416-7160-894D-015C3D1576C3"
+        let lowerUUID = uuid.lowercased()
+        let sessionsPath = "/Users/tester/.codex/sessions/2026/12/20/rollout-2026-12-20T10-00-00-\(uuid).jsonl"
+        let archivedPath = "/Users/tester/.codex/archived_sessions/rollout-2026-12-20T10-00-00-\(lowerUUID).jsonl"
+
+        // Seed legacy schema & full-path keys before UsageCacheStore runs migration
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil), SQLITE_OK)
+        let setupSQL = """
+        CREATE TABLE codex_file_cache (
+            file_key TEXT PRIMARY KEY,
+            path TEXT NOT NULL,
+            mtime_ms INTEGER NOT NULL,
+            file_size INTEGER NOT NULL,
+            tz_id TEXT NOT NULL,
+            input_tokens INTEGER NOT NULL,
+            cached_input_tokens INTEGER NOT NULL,
+            output_tokens INTEGER NOT NULL,
+            total_tokens INTEGER NOT NULL,
+            split_daily_json TEXT NOT NULL
+        );
+        INSERT INTO codex_file_cache VALUES (
+            '\(sessionsPath)', '\(sessionsPath)', 1000, 500, 'Asia/Shanghai',
+            80, 10, 20, 100, '{"2026-12-20|2026-12-20":100}'
+        );
+        INSERT INTO codex_file_cache VALUES (
+            '\(archivedPath)', '\(archivedPath)', 2000, 900, 'Asia/Shanghai',
+            200, 30, 50, 250, '{"2026-12-20|2026-12-20":250}'
+        );
+        """
+        XCTAssertEqual(sqlite3_exec(db, setupSQL, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(db)
+
+        // Opening UsageCacheStore must migrate both legacy keys into 1 canonical lowercase UUID keeping 250 tokens
+        let cache = UsageCacheStore(databaseURL: dbURL)
         let entries = await cache.loadCodexFileEntries()
         XCTAssertEqual(entries.count, 1)
+        let migrated = try XCTUnwrap(entries[lowerUUID])
+        XCTAssertEqual(migrated.summary.totalTokens, 250)
+        XCTAssertEqual(migrated.path, archivedPath)
+        XCTAssertEqual(migrated.mtimeMs, 2000)
+        XCTAssertEqual(migrated.fileSize, 900)
     }
 }

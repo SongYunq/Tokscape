@@ -194,6 +194,131 @@ public actor UsageCacheStore {
         );
         """
         sqlite3_exec(db, sql, nil, nil, nil)
+        migrateCodexFileKeysIfNeeded(db: db)
+    }
+
+    private struct MigratedCodexRow {
+        let canonicalKey: String
+        let path: String
+        let mtimeMs: Int64
+        let fileSize: Int64
+        let tzID: String
+        let inputTokens: Int64
+        let cachedInputTokens: Int64
+        let outputTokens: Int64
+        let totalTokens: Int64
+        let splitDailyJSON: String
+    }
+
+    /// Migrates legacy full-path keys in `codex_file_cache` to canonical UUID/filename keys,
+    /// deduplicating entries moved between `sessions/` and `archived_sessions/`.
+    private static func migrateCodexFileKeysIfNeeded(db: OpaquePointer?) {
+        guard let db else { return }
+
+        var checkStmt: OpaquePointer?
+        let checkSQL = "SELECT COUNT(*) FROM codex_file_cache WHERE instr(file_key, '/') > 0;"
+        guard sqlite3_prepare_v2(db, checkSQL, -1, &checkStmt, nil) == SQLITE_OK, let checkStmt else {
+            return
+        }
+        let legacyCount: Int64
+        if sqlite3_step(checkStmt) == SQLITE_ROW {
+            legacyCount = sqlite3_column_int64(checkStmt, 0)
+        } else {
+            legacyCount = 0
+        }
+        sqlite3_finalize(checkStmt)
+        guard legacyCount > 0 else { return }
+
+        sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil)
+
+        let selectSQL = """
+        SELECT file_key, path, mtime_ms, file_size, tz_id,
+               input_tokens, cached_input_tokens, output_tokens, total_tokens, split_daily_json
+        FROM codex_file_cache;
+        """
+        var selectStmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, selectSQL, -1, &selectStmt, nil) == SQLITE_OK, let selectStmt else {
+            sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+            return
+        }
+
+        var deduplicated: [String: MigratedCodexRow] = [:]
+        var stepResult = sqlite3_step(selectStmt)
+        while stepResult == SQLITE_ROW {
+            if let fileKey = readTextStatic(selectStmt, column: 0),
+               let path = readTextStatic(selectStmt, column: 1),
+               let tzID = readTextStatic(selectStmt, column: 4),
+               let splitDailyJSON = readTextStatic(selectStmt, column: 9) {
+                let candidate = MigratedCodexRow(
+                    canonicalKey: CodexLocalCollector.canonicalFileKey(forPath: path.isEmpty ? fileKey : path),
+                    path: path,
+                    mtimeMs: sqlite3_column_int64(selectStmt, 2),
+                    fileSize: sqlite3_column_int64(selectStmt, 3),
+                    tzID: tzID,
+                    inputTokens: sqlite3_column_int64(selectStmt, 5),
+                    cachedInputTokens: sqlite3_column_int64(selectStmt, 6),
+                    outputTokens: sqlite3_column_int64(selectStmt, 7),
+                    totalTokens: sqlite3_column_int64(selectStmt, 8),
+                    splitDailyJSON: splitDailyJSON
+                )
+                if let existing = deduplicated[candidate.canonicalKey] {
+                    let shouldReplace = candidate.totalTokens > existing.totalTokens ||
+                        (candidate.totalTokens == existing.totalTokens && candidate.fileSize > existing.fileSize) ||
+                        (candidate.totalTokens == existing.totalTokens && candidate.fileSize == existing.fileSize && candidate.mtimeMs > existing.mtimeMs)
+                    if shouldReplace {
+                        deduplicated[candidate.canonicalKey] = candidate
+                    }
+                } else {
+                    deduplicated[candidate.canonicalKey] = candidate
+                }
+            }
+            stepResult = sqlite3_step(selectStmt)
+        }
+        sqlite3_finalize(selectStmt)
+
+        guard stepResult == SQLITE_DONE else {
+            sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+            return
+        }
+
+        guard sqlite3_exec(db, "DELETE FROM codex_file_cache;", nil, nil, nil) == SQLITE_OK else {
+            sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+            return
+        }
+
+        let insertSQL = """
+        INSERT INTO codex_file_cache (
+            file_key, path, mtime_ms, file_size, tz_id,
+            input_tokens, cached_input_tokens, output_tokens, total_tokens, split_daily_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        """
+        var insertStmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, insertSQL, -1, &insertStmt, nil) == SQLITE_OK, let insertStmt else {
+            sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+            return
+        }
+        defer { sqlite3_finalize(insertStmt) }
+
+        for row in deduplicated.values {
+            sqlite3_reset(insertStmt)
+            sqlite3_clear_bindings(insertStmt)
+            sqlite3_bind_text(insertStmt, 1, row.canonicalKey, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(insertStmt, 2, row.path, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_int64(insertStmt, 3, row.mtimeMs)
+            sqlite3_bind_int64(insertStmt, 4, row.fileSize)
+            sqlite3_bind_text(insertStmt, 5, row.tzID, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_int64(insertStmt, 6, row.inputTokens)
+            sqlite3_bind_int64(insertStmt, 7, row.cachedInputTokens)
+            sqlite3_bind_int64(insertStmt, 8, row.outputTokens)
+            sqlite3_bind_int64(insertStmt, 9, row.totalTokens)
+            sqlite3_bind_text(insertStmt, 10, row.splitDailyJSON, -1, SQLITE_TRANSIENT)
+            guard sqlite3_step(insertStmt) == SQLITE_DONE else {
+                sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+                return
+            }
+        }
+
+        sqlite3_exec(db, "COMMIT;", nil, nil, nil)
     }
 
     public func loadAGYFileEntries() -> [String: AGYCacheEntry] {
@@ -300,30 +425,6 @@ public actor UsageCacheStore {
         sqlite3_exec(db, "COMMIT;", nil, nil, nil)
     }
 
-    public func pruneAGYEntries(keeping activeIDs: Set<String>) {
-        guard let db else { return }
-        let existing = Array(loadAGYFileEntries().keys)
-        let staleIDs = existing.filter { !activeIDs.contains($0) }
-        guard !staleIDs.isEmpty else { return }
-
-        sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil)
-        let sql = "DELETE FROM agy_file_cache WHERE conv_id = ?;"
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-            sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
-            return
-        }
-        defer { sqlite3_finalize(stmt) }
-
-        for id in staleIDs {
-            sqlite3_reset(stmt)
-            sqlite3_clear_bindings(stmt)
-            sqlite3_bind_text(stmt, 1, id, -1, SQLITE_TRANSIENT)
-            sqlite3_step(stmt)
-        }
-        sqlite3_exec(db, "COMMIT;", nil, nil, nil)
-    }
-
     public func loadCodexFileEntries() -> [String: CodexCacheEntry] {
         guard let db else { return [:] }
         var result: [String: CodexCacheEntry] = [:]
@@ -424,30 +525,6 @@ public actor UsageCacheStore {
         sqlite3_exec(db, "COMMIT;", nil, nil, nil)
     }
 
-    public func pruneCodexEntries(keeping activeKeys: Set<String>) {
-        guard let db else { return }
-        let existing = Array(loadCodexFileEntries().keys)
-        let staleKeys = existing.filter { !activeKeys.contains($0) }
-        guard !staleKeys.isEmpty else { return }
-
-        sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil)
-        let sql = "DELETE FROM codex_file_cache WHERE file_key = ?;"
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-            sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
-            return
-        }
-        defer { sqlite3_finalize(stmt) }
-
-        for key in staleKeys {
-            sqlite3_reset(stmt)
-            sqlite3_clear_bindings(stmt)
-            sqlite3_bind_text(stmt, 1, key, -1, SQLITE_TRANSIENT)
-            sqlite3_step(stmt)
-        }
-        sqlite3_exec(db, "COMMIT;", nil, nil, nil)
-    }
-
     public func loadSnapshot(for source: UsageSource) -> ProviderSnapshot? {
         loadSnapshot(forKey: source.rawValue)
     }
@@ -499,6 +576,10 @@ public actor UsageCacheStore {
     }
 
     private func readText(_ stmt: OpaquePointer, column: Int32) -> String? {
+        Self.readTextStatic(stmt, column: column)
+    }
+
+    private static func readTextStatic(_ stmt: OpaquePointer, column: Int32) -> String? {
         guard let ptr = sqlite3_column_text(stmt, column) else { return nil }
         return String(cString: ptr)
     }
