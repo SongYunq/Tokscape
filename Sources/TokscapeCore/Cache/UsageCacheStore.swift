@@ -118,6 +118,43 @@ public struct CodexCacheEntry: Sendable, Equatable {
     }
 }
 
+public struct ChatGPTDailyLedgerRow: Sendable, Equatable {
+    public var date: String
+    public var remoteTokens: Int64
+    public var localTokens: Int64
+
+    public var effectiveTokens: Int64 {
+        max(remoteTokens, localTokens)
+    }
+
+    public init(date: String, remoteTokens: Int64 = 0, localTokens: Int64 = 0) {
+        self.date = date
+        self.remoteTokens = remoteTokens
+        self.localTokens = localTokens
+    }
+}
+
+public struct ChatGPTLedgerMeta: Sendable, Equatable {
+    public var longestRunningTurnSec: Int
+    public var totalThreads: Int
+    public var lastRemoteSyncAt: Date?
+    public var lastStatsAsOf: String?
+
+    public init(
+        longestRunningTurnSec: Int = 0,
+        totalThreads: Int = 0,
+        lastRemoteSyncAt: Date? = nil,
+        lastStatsAsOf: String? = nil
+    ) {
+        self.longestRunningTurnSec = longestRunningTurnSec
+        self.totalThreads = totalThreads
+        self.lastRemoteSyncAt = lastRemoteSyncAt
+        self.lastStatsAsOf = lastStatsAsOf
+    }
+
+    public static let empty = ChatGPTLedgerMeta()
+}
+
 public actor UsageCacheStore {
     private var db: OpaquePointer?
     private let encoder = JSONEncoder()
@@ -192,9 +229,47 @@ public actor UsageCacheStore {
             payload_json TEXT NOT NULL,
             fetched_at REAL NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS chatgpt_daily_ledger (
+            date TEXT PRIMARY KEY,
+            remote_tokens INTEGER NOT NULL DEFAULT 0,
+            local_tokens INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS chatgpt_ledger_meta (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            longest_running_turn_sec INTEGER NOT NULL DEFAULT 0,
+            total_threads INTEGER NOT NULL DEFAULT 0,
+            last_remote_sync_at REAL NOT NULL DEFAULT 0,
+            last_stats_as_of TEXT
+        );
         """
         sqlite3_exec(db, sql, nil, nil, nil)
         migrateCodexFileKeysIfNeeded(db: db)
+        invalidateCodexMetadataForScannerUpgradeIfNeeded(db: db)
+    }
+
+    /// One-time metadata invalidation (without deleting ledger rows) so existing on-disk Codex
+    /// rollouts are re-scanned once to pick up compaction `token_usage_record` events.
+    private static func invalidateCodexMetadataForScannerUpgradeIfNeeded(db: OpaquePointer?) {
+        guard let db else { return }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "PRAGMA user_version;", -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return
+        }
+        let version: Int32
+        if sqlite3_step(stmt) == SQLITE_ROW {
+            version = sqlite3_column_int(stmt, 0)
+        } else {
+            version = 0
+        }
+        sqlite3_finalize(stmt)
+        guard version < 2 else { return }
+
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil) == SQLITE_OK else {
+            return
+        }
+        let updated = sqlite3_exec(db, "UPDATE codex_file_cache SET mtime_ms = -1, file_size = -1;", nil, nil, nil) == SQLITE_OK
+        let bumped = updated && sqlite3_exec(db, "PRAGMA user_version = 2;", nil, nil, nil) == SQLITE_OK
+        sqlite3_exec(db, bumped ? "COMMIT;" : "ROLLBACK;", nil, nil, nil)
     }
 
     private struct MigratedCodexRow {
@@ -523,6 +598,161 @@ public actor UsageCacheStore {
         }
 
         sqlite3_exec(db, "COMMIT;", nil, nil, nil)
+    }
+
+    public func loadChatGPTDailyLedger() -> [String: ChatGPTDailyLedgerRow] {
+        guard let db else { return [:] }
+        var result: [String: ChatGPTDailyLedgerRow] = [:]
+        let sql = "SELECT date, remote_tokens, local_tokens FROM chatgpt_daily_ledger;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return [:]
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let date = readText(stmt, column: 0) else { continue }
+            let remoteTokens = sqlite3_column_int64(stmt, 1)
+            let localTokens = sqlite3_column_int64(stmt, 2)
+            result[date] = ChatGPTDailyLedgerRow(
+                date: date,
+                remoteTokens: remoteTokens,
+                localTokens: localTokens
+            )
+        }
+        return result
+    }
+
+    public func mergeChatGPTDailyLedger(
+        remoteDaily: [String: Int64],
+        localDailyUTC: [String: Int64]
+    ) -> [String: ChatGPTDailyLedgerRow] {
+        guard let db else { return [:] }
+        let hasRemote = remoteDaily.values.contains { $0 > 0 }
+        let hasLocal = localDailyUTC.values.contains { $0 > 0 }
+        guard hasRemote || hasLocal else {
+            return loadChatGPTDailyLedger()
+        }
+
+        sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil)
+        var succeeded = true
+
+        if hasRemote {
+            let remoteSQL = """
+            INSERT INTO chatgpt_daily_ledger (date, remote_tokens, local_tokens)
+            VALUES (?, ?, 0)
+            ON CONFLICT(date) DO UPDATE SET
+                remote_tokens = MAX(chatgpt_daily_ledger.remote_tokens, excluded.remote_tokens);
+            """
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, remoteSQL, -1, &stmt, nil) == SQLITE_OK, let stmt {
+                for (date, tokens) in remoteDaily where tokens > 0 {
+                    sqlite3_reset(stmt)
+                    sqlite3_clear_bindings(stmt)
+                    sqlite3_bind_text(stmt, 1, date, -1, SQLITE_TRANSIENT)
+                    sqlite3_bind_int64(stmt, 2, tokens)
+                    if sqlite3_step(stmt) != SQLITE_DONE {
+                        succeeded = false
+                        break
+                    }
+                }
+                sqlite3_finalize(stmt)
+            } else {
+                succeeded = false
+            }
+        }
+
+        if succeeded && hasLocal {
+            let localSQL = """
+            INSERT INTO chatgpt_daily_ledger (date, remote_tokens, local_tokens)
+            VALUES (?, 0, ?)
+            ON CONFLICT(date) DO UPDATE SET
+                local_tokens = MAX(chatgpt_daily_ledger.local_tokens, excluded.local_tokens);
+            """
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, localSQL, -1, &stmt, nil) == SQLITE_OK, let stmt {
+                for (date, tokens) in localDailyUTC where tokens > 0 {
+                    sqlite3_reset(stmt)
+                    sqlite3_clear_bindings(stmt)
+                    sqlite3_bind_text(stmt, 1, date, -1, SQLITE_TRANSIENT)
+                    sqlite3_bind_int64(stmt, 2, tokens)
+                    if sqlite3_step(stmt) != SQLITE_DONE {
+                        succeeded = false
+                        break
+                    }
+                }
+                sqlite3_finalize(stmt)
+            } else {
+                succeeded = false
+            }
+        }
+
+        sqlite3_exec(db, succeeded ? "COMMIT;" : "ROLLBACK;", nil, nil, nil)
+        return loadChatGPTDailyLedger()
+    }
+
+    public func loadChatGPTLedgerMeta() -> ChatGPTLedgerMeta {
+        guard let db else { return .empty }
+        let sql = """
+        SELECT longest_running_turn_sec, total_threads, last_remote_sync_at, last_stats_as_of
+        FROM chatgpt_ledger_meta
+        WHERE id = 1;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return .empty
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        guard sqlite3_step(stmt) == SQLITE_ROW else {
+            return .empty
+        }
+        let longestTurn = Int(sqlite3_column_int64(stmt, 0))
+        let totalThreads = Int(sqlite3_column_int64(stmt, 1))
+        let syncTimestamp = sqlite3_column_double(stmt, 2)
+        let lastStatsAsOf = readText(stmt, column: 3)
+
+        return ChatGPTLedgerMeta(
+            longestRunningTurnSec: longestTurn,
+            totalThreads: totalThreads,
+            lastRemoteSyncAt: syncTimestamp > 0 ? Date(timeIntervalSince1970: syncTimestamp) : nil,
+            lastStatsAsOf: lastStatsAsOf
+        )
+    }
+
+    public func mergeChatGPTLedgerMeta(
+        longestRunningTurnSec: Int,
+        totalThreads: Int,
+        remoteSyncedAt: Date?,
+        statsAsOf: String?
+    ) -> ChatGPTLedgerMeta {
+        guard let db else { return .empty }
+        let sql = """
+        INSERT INTO chatgpt_ledger_meta (
+            id, longest_running_turn_sec, total_threads, last_remote_sync_at, last_stats_as_of
+        ) VALUES (1, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            longest_running_turn_sec = MAX(chatgpt_ledger_meta.longest_running_turn_sec, excluded.longest_running_turn_sec),
+            total_threads = MAX(chatgpt_ledger_meta.total_threads, excluded.total_threads),
+            last_remote_sync_at = MAX(chatgpt_ledger_meta.last_remote_sync_at, excluded.last_remote_sync_at),
+            last_stats_as_of = COALESCE(excluded.last_stats_as_of, chatgpt_ledger_meta.last_stats_as_of);
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return loadChatGPTLedgerMeta()
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        sqlite3_bind_int64(stmt, 1, Int64(max(0, longestRunningTurnSec)))
+        sqlite3_bind_int64(stmt, 2, Int64(max(0, totalThreads)))
+        sqlite3_bind_double(stmt, 3, remoteSyncedAt?.timeIntervalSince1970 ?? 0)
+        if let statsAsOf, !statsAsOf.isEmpty {
+            sqlite3_bind_text(stmt, 4, statsAsOf, -1, SQLITE_TRANSIENT)
+        } else {
+            sqlite3_bind_null(stmt, 4)
+        }
+        sqlite3_step(stmt)
+        return loadChatGPTLedgerMeta()
     }
 
     public func loadSnapshot(for source: UsageSource) -> ProviderSnapshot? {

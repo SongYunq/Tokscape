@@ -131,7 +131,7 @@ struct BreakdownBarView: View {
                 Circle()
                     .fill(gpt.isStaleCache ? Color.orange : (gpt.lifetimeTokens > 0 ? Color.green : Color.secondary))
                     .frame(width: 7, height: 7)
-                Text(gpt.statusNote ?? "已通过 Codex 登录态同步全账号汇总")
+                Text(gpt.statusNote ?? "基于本地 SQLite 账本统计")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)

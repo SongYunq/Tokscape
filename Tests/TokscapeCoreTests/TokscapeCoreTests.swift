@@ -275,31 +275,20 @@ final class TokscapeCoreTests: XCTestCase {
         XCTAssertEqual(summary.splitDailyTokens["2026-12-20|2026-12-21"], 2400)
     }
 
-    func testChatGPTDualReconciliationPrefersRemoteAndCompensatesLag() {
-        let remote = ProviderSnapshot(
-            source: .chatgpt,
-            lifetimeTokens: 1_000,
-            peakDailyTokens: 600,
+    func testChatGPTLedgerProjectionFromZeroAndConservedLocalShift() {
+        let ledger: [String: ChatGPTDailyLedgerRow] = [
+            "2026-12-16": ChatGPTDailyLedgerRow(date: "2026-12-16", remoteTokens: 600, localTokens: 150), // remote higher (web/cloud)
+            "2026-12-20": ChatGPTDailyLedgerRow(date: "2026-12-20", remoteTokens: 400, localTokens: 800)  // local ahead of remote
+        ]
+        let meta = ChatGPTLedgerMeta(
             longestRunningTurnSec: 900,
-            longestStreakDays: 2,
-            currentStreakDays: 2,
             totalThreads: 10,
-            dailyBuckets: [
-                DailyBucket(date: "2026-12-16", tokens: 600, chatgptTokens: 600), // remote higher (web/cloud)
-                DailyBucket(date: "2026-12-20", tokens: 400, chatgptTokens: 400)  // remote lagging
-            ],
-            weeklyBuckets: [],
-            cumulativeBuckets: [
-                DailyBucket(date: "2026-12-16", tokens: 600, chatgptTokens: 600),
-                DailyBucket(date: "2026-12-20", tokens: 1_000, chatgptTokens: 1_000)
-            ],
-            fetchedAt: Date(timeIntervalSince1970: 1_797_790_000),
-            statsAsOf: "2026-12-20"
+            lastRemoteSyncAt: Date(timeIntervalSince1970: 1_797_790_000),
+            lastStatsAsOf: "2026-12-20"
         )
-
         let local = CodexLocalSummary(
             splitDailyTokens: [
-                "2026-12-16|2026-12-16": 150, // lower than remote -> must keep remote 600
+                "2026-12-16|2026-12-16": 150,
                 "2026-12-20|2026-12-20": 500, // UTC 12-20 daytime
                 "2026-12-20|2026-12-21": 300  // UTC 12-20 16:00-23:59 == Shanghai 12-21 00:00-07:59
             ],
@@ -311,35 +300,129 @@ final class TokscapeCoreTests: XCTestCase {
             totalTokens: 950
         )
 
-        // Check at 2026-12-21 04:00+08 (localToday = 2026-12-21)
+        // Check at 2026-12-21 04:00+08
         let earlyMorning = Date(timeIntervalSince1970: DateKeyHelper.parseRFC3339Seconds("2026-12-21T04:00:00+08:00")!)
-        let r1 = ChatGPTCollector.reconcile(
-            remote: remote,
+        let r1 = ChatGPTCollector.buildSnapshotFromLedger(
+            ledger: ledger,
+            meta: meta,
             local: local,
             staleReason: nil,
             now: earlyMorning,
             timeZone: shanghaiTZ
         )
-        // Compensation on 2026-12-20 UTC = 800 - 400 = 400 -> lifetime = 1000 + 400 = 1400
+
+        // Zero-based exact conservation: 600 + 500 + 300 = 1400
         XCTAssertEqual(r1.lifetimeTokens, 1_400)
         XCTAssertEqual(r1.dailyBuckets.first(where: { $0.date == "2026-12-16" })?.tokens, 600) // remote wins
         XCTAssertEqual(r1.dailyBuckets.first(where: { $0.date == "2026-12-20" })?.tokens, 500) // 800 - 300 shifted
-        XCTAssertEqual(r1.dailyBuckets.first(where: { $0.date == "2026-12-21" })?.tokens, 300) // shifted to localToday
-        XCTAssertEqual(r1.cumulativeBuckets.last?.tokens, 1_400)
+        XCTAssertEqual(r1.dailyBuckets.first(where: { $0.date == "2026-12-21" })?.tokens, 300) // shifted to local day
         XCTAssertEqual(r1.dailyBuckets.reduce(0) { $0 + $1.tokens }, 1_400)
+        XCTAssertEqual(r1.cumulativeBuckets.first?.tokens, 600)
+        XCTAssertEqual(r1.cumulativeBuckets.last?.tokens, 1_400)
+        XCTAssertEqual(r1.longestRunningTurnSec, 900)
+        XCTAssertEqual(r1.totalThreads, 10)
         XCTAssertFalse(r1.isStaleCache)
-        XCTAssertTrue(r1.statusNote?.contains("补齐延迟") ?? false)
+        XCTAssertTrue(r1.statusNote?.contains("本地实时领先") ?? false)
 
-        // Re-running with the same immutable `remote` must be strictly idempotent (zero double counting)
-        let r2 = ChatGPTCollector.reconcile(
-            remote: remote,
+        // Projecting on the next day (2026-12-22) keeps the 300 tokens on 2026-12-21 without bouncing back.
+        let nextDay = Date(timeIntervalSince1970: DateKeyHelper.parseRFC3339Seconds("2026-12-22T12:00:00+08:00")!)
+        let r2 = ChatGPTCollector.buildSnapshotFromLedger(
+            ledger: ledger,
+            meta: meta,
             local: local,
             staleReason: nil,
-            now: earlyMorning,
+            now: nextDay,
             timeZone: shanghaiTZ
         )
-        XCTAssertEqual(r2.lifetimeTokens, r1.lifetimeTokens)
+        XCTAssertEqual(r2.lifetimeTokens, 1_400)
         XCTAssertEqual(r2.dailyBuckets, r1.dailyBuckets)
+        XCTAssertEqual(r2.cumulativeBuckets, r1.cumulativeBuckets)
+    }
+
+    func testChatGPTLocalLedgerMonotonicAndSurvivesRemoteWindowDrop() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tokscape-gpt-ledger-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let cache = UsageCacheStore(databaseURL: tempRoot.appendingPathComponent("cache.sqlite"))
+
+        // Initial merge: remote has an old day + lagging today; local leads today.
+        let m1 = await cache.mergeChatGPTDailyLedger(
+            remoteDaily: ["2025-03-01": 500, "2026-12-20": 400],
+            localDailyUTC: ["2026-12-20": 800]
+        )
+        XCTAssertEqual(m1.values.reduce(Int64(0)) { $0 + $1.effectiveTokens }, 1_300)
+
+        // Remote rolling 365-day window drops 2025-03-01 and local files are cleared; remote now exceeds 800 on 12-20.
+        let m2 = await cache.mergeChatGPTDailyLedger(
+            remoteDaily: ["2026-12-20": 900, "2026-12-21": 200],
+            localDailyUTC: [:]
+        )
+        XCTAssertEqual(m2["2025-03-01"]?.effectiveTokens, 500)
+        XCTAssertEqual(m2["2026-12-20"]?.remoteTokens, 900)
+        XCTAssertEqual(m2["2026-12-20"]?.localTokens, 800)
+        XCTAssertEqual(m2["2026-12-20"]?.effectiveTokens, 900)
+        XCTAssertEqual(m2["2026-12-21"]?.effectiveTokens, 200)
+        XCTAssertEqual(m2.values.reduce(Int64(0)) { $0 + $1.effectiveTokens }, 1_600)
+
+        // Lower remote value must never reduce existing high-watermark.
+        let m3 = await cache.mergeChatGPTDailyLedger(
+            remoteDaily: ["2026-12-20": 100],
+            localDailyUTC: [:]
+        )
+        XCTAssertEqual(m3["2026-12-20"]?.remoteTokens, 900)
+        XCTAssertEqual(m3["2026-12-20"]?.effectiveTokens, 900)
+    }
+
+    func testChatGPTLedgerSeedsFromLegacyRemoteSnapshotCache() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tokscape-gpt-seed-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let cache = UsageCacheStore(databaseURL: tempRoot.appendingPathComponent("cache.sqlite"))
+        let syncedAt = Date(timeIntervalSince1970: 1_797_790_000)
+        let legacyRemote = ProviderSnapshot(
+            source: .chatgpt,
+            lifetimeTokens: 1_000,
+            peakDailyTokens: 600,
+            longestRunningTurnSec: 420,
+            longestStreakDays: 2,
+            currentStreakDays: 2,
+            totalThreads: 12,
+            dailyBuckets: [
+                DailyBucket(date: "2026-12-16", tokens: 600, chatgptTokens: 600),
+                DailyBucket(date: "2026-12-20", tokens: 400, chatgptTokens: 400)
+            ],
+            fetchedAt: syncedAt,
+            statsAsOf: "2026-12-20",
+            isStaleCache: false
+        )
+        await cache.saveSnapshot(legacyRemote, forKey: ChatGPTCollector.remoteCacheKey)
+
+        let missingAuth = tempRoot.appendingPathComponent("missing-auth.json")
+        let collector = ChatGPTCollector(
+            authFileURL: missingAuth,
+            localCollector: CodexLocalCollector(codexHomeURL: tempRoot, timeZone: shanghaiTZ),
+            timeZone: shanghaiTZ
+        )
+        let snapshot = await collector.collect(cache: cache, forceRefresh: false)
+        XCTAssertTrue(snapshot.isStaleCache)
+        XCTAssertEqual(snapshot.lifetimeTokens, 1_000)
+        XCTAssertEqual(snapshot.longestRunningTurnSec, 420)
+        XCTAssertEqual(snapshot.totalThreads, 12)
+        XCTAssertEqual(snapshot.statsAsOf, "2026-12-20")
+        XCTAssertTrue(snapshot.statusNote?.contains("当前展示本地账本") ?? false)
+
+        let ledger = await cache.loadChatGPTDailyLedger()
+        XCTAssertEqual(ledger["2026-12-16"]?.remoteTokens, 600)
+        XCTAssertEqual(ledger["2026-12-20"]?.remoteTokens, 400)
+        let meta = await cache.loadChatGPTLedgerMeta()
+        XCTAssertEqual(meta.longestRunningTurnSec, 420)
+        XCTAssertEqual(meta.totalThreads, 12)
+        XCTAssertEqual(meta.lastStatsAsOf, "2026-12-20")
+        XCTAssertNotNil(meta.lastRemoteSyncAt)
     }
 
     func testCodexAppendOnlyLedgerRetainsDeletedAndDeduplicatesArchivedMoves() async throws {
@@ -451,6 +534,7 @@ final class TokscapeCoreTests: XCTestCase {
             '\(archivedPath)', '\(archivedPath)', 2000, 900, 'Asia/Shanghai',
             200, 30, 50, 250, '{"2026-12-20|2026-12-20":250}'
         );
+        PRAGMA user_version = 2;
         """
         XCTAssertEqual(sqlite3_exec(db, setupSQL, nil, nil, nil), SQLITE_OK)
         sqlite3_close(db)
@@ -464,5 +548,110 @@ final class TokscapeCoreTests: XCTestCase {
         XCTAssertEqual(migrated.path, archivedPath)
         XCTAssertEqual(migrated.mtimeMs, 2000)
         XCTAssertEqual(migrated.fileSize, 900)
+    }
+
+    func testCodexScannerHybridTokenUsageRecordCapturesCompactionAndLegacyTurns() {
+        let jsonl = """
+        {"timestamp":"2026-08-10T10:00:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":900,"cached_input_tokens":200,"output_tokens":100,"total_tokens":1000},"last_token_usage":{"input_tokens":900,"cached_input_tokens":200,"output_tokens":100,"total_tokens":1000}}}}
+        {"timestamp":"2026-12-20T15:55:00.000Z","type":"token_usage_record","payload":{"response_id":"resp-1","usage":{"input_tokens":1800,"cached_input_tokens":1000,"output_tokens":200,"total_tokens":2000}}}
+        {"timestamp":"2026-12-20T15:55:01.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":2700,"cached_input_tokens":1200,"output_tokens":300,"total_tokens":3000},"last_token_usage":{"input_tokens":1800,"cached_input_tokens":1000,"output_tokens":200,"total_tokens":2000}}}}
+        {"timestamp":"2026-12-20T15:55:02.000Z","type":"token_usage_record","payload":{"response_id":"resp-1","usage":{"input_tokens":1800,"cached_input_tokens":1000,"output_tokens":200,"total_tokens":2000}}}
+        {"timestamp":"2026-12-20T17:10:00.000Z","type":"token_usage_record","payload":{"response_id":"resp-compact","usage":{"input_tokens":4500,"cached_input_tokens":3000,"output_tokens":500,"total_tokens":5000}}}
+        """
+
+        let summary = CodexTranscriptFastScanner.scan(data: Data(jsonl.utf8), timeZone: shanghaiTZ)
+        XCTAssertEqual(summary.totalTokens, 8000)
+        XCTAssertEqual(summary.inputTokens, 7200)
+        XCTAssertEqual(summary.cachedInputTokens, 4200)
+        XCTAssertEqual(summary.outputTokens, 800)
+        XCTAssertEqual(summary.splitDailyTokens["2026-08-10|2026-08-10"], 1000)
+        XCTAssertEqual(summary.splitDailyTokens["2026-12-20|2026-12-20"], 2000)
+        XCTAssertEqual(summary.splitDailyTokens["2026-12-20|2026-12-21"], 5000)
+    }
+
+    func testCodexScannerUpgradeVersionInvalidatesMetadataWithoutLosingDeletedLedger() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tokscape-codex-upgrade-\(UUID().uuidString)", isDirectory: true)
+        let sessionDir = tempRoot.appendingPathComponent("sessions/2026/12/20", isDirectory: true)
+        try FileManager.default.createDirectory(at: sessionDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let id1 = "01a29391-3416-7160-894d-015c3d1576c3"
+        let id2 = "01a29391-3416-7160-894d-015c3d1576c9"
+        let liveFile = sessionDir.appendingPathComponent("rollout-2026-12-20T10-00-00-\(id1).jsonl")
+        let jsonl = """
+        {"timestamp":"2026-12-20T10:00:00.000Z","type":"token_usage_record","payload":{"response_id":"resp-a","usage":{"input_tokens":180,"cached_input_tokens":50,"output_tokens":20,"total_tokens":200}}}
+        {"timestamp":"2026-12-20T10:00:01.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":180,"cached_input_tokens":50,"output_tokens":20,"total_tokens":200},"last_token_usage":{"input_tokens":180,"cached_input_tokens":50,"output_tokens":20,"total_tokens":200}}}}
+        {"timestamp":"2026-12-20T10:05:00.000Z","type":"token_usage_record","payload":{"response_id":"resp-compact","usage":{"input_tokens":450,"cached_input_tokens":200,"output_tokens":50,"total_tokens":500}}}
+        """
+        try jsonl.write(to: liveFile, atomically: true, encoding: .utf8)
+
+        let attrs = try liveFile.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+        let mtimeMs = Int64((attrs.contentModificationDate?.timeIntervalSince1970 ?? 0) * 1000.0)
+        let fileSize = Int64(attrs.fileSize ?? 0)
+
+        let dbURL = tempRoot.appendingPathComponent("cache.sqlite")
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil), SQLITE_OK)
+        let setupSQL = """
+        CREATE TABLE codex_file_cache (
+            file_key TEXT PRIMARY KEY,
+            path TEXT NOT NULL,
+            mtime_ms INTEGER NOT NULL,
+            file_size INTEGER NOT NULL,
+            tz_id TEXT NOT NULL,
+            input_tokens INTEGER NOT NULL,
+            cached_input_tokens INTEGER NOT NULL,
+            output_tokens INTEGER NOT NULL,
+            total_tokens INTEGER NOT NULL,
+            split_daily_json TEXT NOT NULL
+        );
+        INSERT INTO codex_file_cache VALUES (
+            '\(id1)', '\(liveFile.path)', \(mtimeMs), \(fileSize), 'Asia/Shanghai',
+            180, 50, 20, 200, '{"2026-12-20|2026-12-20":200}'
+        );
+        INSERT INTO codex_file_cache VALUES (
+            '\(id2)', '/deleted/rollout-\(id2).jsonl', 1000, 500, 'Asia/Shanghai',
+            250, 50, 50, 300, '{"2026-12-19|2026-12-19":300}'
+        );
+        """
+        XCTAssertEqual(sqlite3_exec(db, setupSQL, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(db)
+
+        // Opening UsageCacheStore must bump user_version to 2 and invalidate metadata while preserving deleted rows.
+        let cache = UsageCacheStore(databaseURL: dbURL)
+        let collector = CodexLocalCollector(codexHomeURL: tempRoot, timeZone: shanghaiTZ)
+        let summary = await collector.collect(cache: cache)
+        XCTAssertEqual(summary.sessionCount, 2)
+        XCTAssertEqual(summary.totalTokens, 1000) // id1 re-scanned (700) + deleted id2 retained (300)
+
+        var checkDB: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(dbURL.path, &checkDB, SQLITE_OPEN_READONLY, nil), SQLITE_OK)
+        var stmt: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(checkDB, "PRAGMA user_version;", -1, &stmt, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_step(stmt), SQLITE_ROW)
+        XCTAssertEqual(sqlite3_column_int(stmt, 0), 2)
+        sqlite3_finalize(stmt)
+        sqlite3_close(checkDB)
+    }
+
+    func testAGYScannerFallbackTimestampWhenCreatedAtMissing() {
+        let jsonlInherit = """
+        {"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-12-19T16:30:00Z"}
+        {"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","model":"gemini-4-neon-xhigh","input_tokens":100,"cache_read_tokens":200,"output_tokens":50}
+        """
+        let s1 = AGYTranscriptFastScanner.scan(data: Data(jsonlInherit.utf8), timeZone: shanghaiTZ)
+        XCTAssertEqual(s1.totalTokens, 350)
+        XCTAssertEqual(s1.dailyTokens["2026-12-20"], 350)
+        XCTAssertEqual(s1.dailyTokens.values.reduce(0, +), s1.totalTokens)
+
+        let jsonlNoTs = """
+        {"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","model":"gemini-4-neon-xhigh","input_tokens":400,"cache_read_tokens":500,"output_tokens":100}
+        """
+        let fallback = DateKeyHelper.parseRFC3339Seconds("2026-12-21T02:00:00+08:00")!
+        let s2 = AGYTranscriptFastScanner.scan(data: Data(jsonlNoTs.utf8), timeZone: shanghaiTZ, fallbackTimestamp: fallback)
+        XCTAssertEqual(s2.totalTokens, 1000)
+        XCTAssertEqual(s2.dailyTokens["2026-12-21"], 1000)
+        XCTAssertEqual(s2.dailyTokens.values.reduce(0, +), s2.totalTokens)
     }
 }
