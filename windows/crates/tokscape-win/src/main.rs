@@ -4,6 +4,8 @@ mod app;
 #[cfg(windows)]
 mod graphics;
 mod layout;
+#[cfg(windows)]
+mod system;
 mod theme;
 #[cfg(windows)]
 mod window;

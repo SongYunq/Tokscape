@@ -15,6 +15,15 @@ pub struct NiceYAxisScale {
     pub ticks: Vec<i64>,
 }
 
+/// Fritsch-Carlson 单调三次 Hermite 样条的一段三次贝塞尔曲线。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SplineSegment {
+    pub p0: (f32, f32),
+    pub c1: (f32, f32),
+    pub c2: (f32, f32),
+    pub p1: (f32, f32),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeatmapCellData {
     pub col: usize,
@@ -323,6 +332,108 @@ impl ChartSeriesHelper {
             prev = clamped;
         }
         result
+    }
+
+    /// 在两份等长归一化曲线之间做单调安全线性插值（`t` 钳位至 `[0, 1]`）。
+    pub fn lerp_samples(from: &[f64], to: &[f64], t: f64) -> Vec<f64> {
+        let clamped_t = t.clamp(0.0, 1.0);
+        let len = to.len();
+        let mut out = Vec::with_capacity(len);
+        for (i, &target) in to.iter().enumerate() {
+            let start = from.get(i).copied().unwrap_or(0.0);
+            out.push((start + (target - start) * clamped_t).clamp(0.0, 1.0));
+        }
+        out
+    }
+
+    /// 生成均匀分布的坐标轴刻度索引（首尾锚定）。
+    pub fn evenly_spaced_indices(count: usize, max_ticks: usize) -> Vec<usize> {
+        if count == 0 {
+            return Vec::new();
+        }
+        if count <= max_ticks || max_ticks < 2 {
+            return (0..count).collect();
+        }
+        let mut indices = Vec::with_capacity(max_ticks);
+        for i in 0..max_ticks {
+            let idx = ((i as f64) / ((max_ticks - 1) as f64) * ((count - 1) as f64)).round() as usize;
+            if indices.last().copied() != Some(idx) {
+                indices.push(idx);
+            }
+        }
+        indices
+    }
+
+    /// Fritsch-Carlson 单调三次 Hermite 样条插值，数学上保证不出现过冲或下凹。
+    pub fn monotone_cubic_segments(points: &[(f32, f32)]) -> Vec<SplineSegment> {
+        let n = points.len();
+        if n < 2 {
+            return Vec::new();
+        }
+        if n == 2 {
+            let p0 = points[0];
+            let p1 = points[1];
+            return vec![SplineSegment {
+                p0,
+                c1: p0,
+                c2: p1,
+                p1,
+            }];
+        }
+
+        let mut dx = vec![0.0f32; n - 1];
+        let mut m = vec![0.0f32; n - 1];
+        for i in 0..(n - 1) {
+            let h = points[i + 1].0 - points[i].0;
+            dx[i] = h;
+            m[i] = if h > 0.0 {
+                (points[i + 1].1 - points[i].1) / h
+            } else {
+                0.0
+            };
+        }
+
+        let mut tangents = vec![0.0f32; n];
+        tangents[0] = m[0];
+        tangents[n - 1] = m[n - 2];
+        for i in 1..(n - 1) {
+            if m[i - 1] == 0.0 || m[i] == 0.0 || (m[i - 1] > 0.0) != (m[i] > 0.0) {
+                tangents[i] = 0.0;
+            } else {
+                tangents[i] = (m[i - 1] + m[i]) * 0.5;
+            }
+        }
+
+        // Fritsch-Carlson 切线钳位，严格保证每段内单调
+        for i in 0..(n - 1) {
+            if m[i] == 0.0 {
+                tangents[i] = 0.0;
+                tangents[i + 1] = 0.0;
+            } else {
+                let a = tangents[i] / m[i];
+                let b = tangents[i + 1] / m[i];
+                let mag_sq = a * a + b * b;
+                if mag_sq > 9.0 {
+                    let tau = 3.0 / mag_sq.sqrt();
+                    tangents[i] = tau * a * m[i];
+                    tangents[i + 1] = tau * b * m[i];
+                }
+            }
+        }
+
+        let mut segments = Vec::with_capacity(n - 1);
+        for i in 0..(n - 1) {
+            let p0 = points[i];
+            let p1 = points[i + 1];
+            let h = dx[i] / 3.0;
+            segments.push(SplineSegment {
+                p0,
+                c1: (p0.0 + h, p0.1 + tangents[i] * h),
+                c2: (p1.0 - h, p1.1 - tangents[i + 1] * h),
+                p1,
+            });
+        }
+        segments
     }
 }
 

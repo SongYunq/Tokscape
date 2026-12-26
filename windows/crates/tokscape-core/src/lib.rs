@@ -16,7 +16,7 @@ pub use aggregator::Aggregator;
 pub use cache::{AgyCacheEntry, AgyFileSummary, AgyModelAccumulator, UsageCacheStore};
 pub use chart_series::{
     ChartSeriesHelper, HeatmapCellData, HeatmapGridModel, MonthLabelData, NiceYAxisScale,
-    PreparedSourceVisuals,
+    PreparedSourceVisuals, SplineSegment,
 };
 pub use collectors::{AgyCollector, AgyTranscriptFastScanner, ChatGptCollector};
 pub use formatters::{DateKeyHelper, UsageFormatters};

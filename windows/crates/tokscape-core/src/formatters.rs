@@ -129,6 +129,45 @@ fn format_one_decimal(value: f64) -> String {
 pub struct DateKeyHelper;
 
 impl DateKeyHelper {
+    /// 获取当前 Unix 秒时间戳。
+    pub fn now_unix_seconds() -> f64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0)
+    }
+
+    /// 获取本机当前时区相对 UTC 的偏移（秒，东八区为 `+28800`）。
+    pub fn local_utc_offset_seconds() -> i64 {
+        #[cfg(windows)]
+        {
+            use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+            let mut tzi = TIME_ZONE_INFORMATION::default();
+            let id = unsafe { GetTimeZoneInformation(&mut tzi) };
+            let active_bias = match id {
+                1 => tzi.StandardBias,
+                2 => tzi.DaylightBias,
+                _ => 0,
+            };
+            -((tzi.Bias + active_bias) as i64) * 60
+        }
+        #[cfg(unix)]
+        {
+            let now = Self::now_unix_seconds() as libc::time_t;
+            let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+            unsafe {
+                if libc::localtime_r(&now, tm.as_mut_ptr()).is_null() {
+                    return 0;
+                }
+                tm.assume_init().tm_gmtoff
+            }
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            0
+        }
+    }
+
     /// 将 Unix 秒时间戳按指定偏移（秒，东八区为 `+28800`）转为 `YYYY-MM-DD`。
     pub fn date_str_from_unix_seconds(seconds: f64, utc_offset_seconds: i64) -> String {
         let local_days = ((seconds + utc_offset_seconds as f64) / 86_400.0).floor() as i64;

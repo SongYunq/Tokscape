@@ -547,11 +547,13 @@ dependencies = [
 name = "tokscape-core"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "rayon",
  "rusqlite",
  "serde",
  "serde_json",
  "ureq",
+ "windows",
 ]
 
 [[package]]
@@ -560,6 +562,7 @@ version = "0.1.0"
 dependencies = [
  "tokscape-core",
  "windows",
+ "windows-numerics",
 ]
 
 [[package]]

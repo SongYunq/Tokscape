@@ -1,6 +1,6 @@
 //! D3D11 + DXGI Composition SwapChain + Direct2D + DirectWrite + DirectComposition 图形底座。
 //!
-//! v1 管线：每帧透明清屏后绘制 Direct2D/DirectWrite 内容，由 DWM 在下层渲染原生 Mica / Acrylic；
+//! v1 管线：透明清屏 + Direct2D/DirectWrite 原生 Fluent 绘制，底层由 DWM 渲染 Mica；
 //! v2 液态玻璃：复用同一 `ID3D11Device`，在 `glass_shader` 中追加自定义 HLSL 折射 Pass。
 
 use windows::Win32::Foundation::HWND;
@@ -9,8 +9,10 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1CreateFactory,
-    ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
+    D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_CUSTOM, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LINE_JOIN_ROUND, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory,
+    ID2D1Factory1, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
@@ -28,10 +30,13 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_PRESENT, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_PRESENT, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
 };
-use windows::core::{Interface, Result};
+use windows::core::{Error, Interface, Result};
+
+use crate::graphics::text::TextResources;
 
 #[allow(dead_code)]
 pub struct GpuContext {
@@ -40,6 +45,10 @@ pub struct GpuContext {
     pub d2d_device: ID2D1Device,
     pub d2d_context: ID2D1DeviceContext,
     pub dwrite_factory: IDWriteFactory,
+    pub text: TextResources,
+    pub dashed_grid_stroke: ID2D1StrokeStyle,
+    pub dashed_rule_stroke: ID2D1StrokeStyle,
+    pub round_stroke: ID2D1StrokeStyle,
     pub swap_chain: IDXGISwapChain1,
     pub target_bitmap: Option<ID2D1Bitmap1>,
     pub dcomp_device: IDCompositionDevice,
@@ -85,6 +94,41 @@ impl GpuContext {
 
         let dwrite_factory: IDWriteFactory =
             unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+        let text = TextResources::new(dwrite_factory.clone())?;
+
+        let dashed_grid_stroke = unsafe {
+            ID2D1Factory::CreateStrokeStyle(
+                &d2d_factory,
+                &D2D1_STROKE_STYLE_PROPERTIES {
+                    dashStyle: D2D1_DASH_STYLE_CUSTOM,
+                    ..Default::default()
+                },
+                Some(&[3.0, 3.0]),
+            )?
+        };
+        let dashed_rule_stroke = unsafe {
+            ID2D1Factory::CreateStrokeStyle(
+                &d2d_factory,
+                &D2D1_STROKE_STYLE_PROPERTIES {
+                    dashStyle: D2D1_DASH_STYLE_CUSTOM,
+                    ..Default::default()
+                },
+                Some(&[4.0, 4.0]),
+            )?
+        };
+        let round_stroke = unsafe {
+            ID2D1Factory::CreateStrokeStyle(
+                &d2d_factory,
+                &D2D1_STROKE_STYLE_PROPERTIES {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    dashCap: D2D1_CAP_STYLE_ROUND,
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
+                    ..Default::default()
+                },
+                None,
+            )?
+        };
 
         let dxgi_adapter = unsafe { dxgi_device.GetAdapter()? };
         let dxgi_factory: IDXGIFactory2 = unsafe { dxgi_adapter.GetParent()? };
@@ -123,6 +167,10 @@ impl GpuContext {
             d2d_device,
             d2d_context,
             dwrite_factory,
+            text,
+            dashed_grid_stroke,
+            dashed_rule_stroke,
+            round_stroke,
             swap_chain,
             target_bitmap: None,
             dcomp_device,
@@ -136,7 +184,6 @@ impl GpuContext {
         Ok(ctx)
     }
 
-    /// 绑定当前 SwapChain backbuffer 为 Direct2D 绘制目标。
     fn bind_backbuffer_target(&mut self) -> Result<()> {
         let surface: IDXGISurface = unsafe { self.swap_chain.GetBuffer(0)? };
         let bitmap_props = D2D1_BITMAP_PROPERTIES1 {
@@ -160,7 +207,6 @@ impl GpuContext {
         Ok(())
     }
 
-    /// 窗口尺寸或 DPI 变更时安全重建缓冲：必须先解绑并释放旧位图再调用 `ResizeBuffers`。
     pub fn resize(&mut self, width: u32, height: u32, dpi: f32) -> Result<()> {
         let safe_w = width.max(1);
         let safe_h = height.max(1);
@@ -186,7 +232,6 @@ impl GpuContext {
         self.bind_backbuffer_target()
     }
 
-    /// TODO(win-m2): 处理 `DXGI_ERROR_DEVICE_REMOVED` / `RESET` 时一键重建整个 GPU 上下文。
     pub fn recreate(hwnd: HWND, width: u32, height: u32, dpi: f32) -> Result<Self> {
         Self::new(hwnd, width, height, dpi)
     }
@@ -197,5 +242,12 @@ impl GpuContext {
             self.dcomp_device.Commit()?;
         }
         Ok(())
+    }
+
+    pub fn is_device_lost(err: &Error) -> bool {
+        matches!(
+            err.code(),
+            DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET
+        )
     }
 }

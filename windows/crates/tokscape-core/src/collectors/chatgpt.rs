@@ -1,7 +1,8 @@
-//! ChatGPT / Codex 账号汇总采集器骨架。
+//! ChatGPT / Codex 账号汇总采集器。
 //!
 //! 凭证仅在请求瞬间读入内存，绝不打印、绝不转存进 SQLite 或日志。
 
+use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -13,6 +14,11 @@ use crate::models::{DailyBucket, ProviderSnapshot, UsageSource, WeeklyBucket};
 pub const PROFILE_ENDPOINT: &str = "https://chatgpt.com/backend-api/wham/profiles/me";
 pub const MIN_AUTO_REFRESH_SECS: f64 = 60.0;
 pub const REQUEST_TIMEOUT_SECS: u64 = 15;
+
+struct Credentials {
+    access_token: String,
+    account_id: String,
+}
 
 pub struct ChatGptCollector {
     pub auth_file_path: Option<PathBuf>,
@@ -41,36 +47,94 @@ impl ChatGptCollector {
             .map(|home| PathBuf::from(home).join(".codex").join("auth.json"))
     }
 
-    /// 预留：构建配置了 Windows 系统代理与 Schannel 的同步 `ureq::Agent`。
+    /// 构建配置了 Windows 系统代理与 Schannel 的同步 `ureq::Agent`。
     pub fn build_http_agent() -> ureq::Agent {
         let tls = ureq::tls::TlsConfig::builder()
             .provider(ureq::tls::TlsProvider::NativeTls)
             .build();
         ureq::Agent::config_builder()
             .tls_config(tls)
+            .http_status_as_error(false)
             .timeout_global(Some(Duration::from_secs(REQUEST_TIMEOUT_SECS)))
             .build()
             .new_agent()
     }
 
-    /// TODO(win-m1): 补齐 `auth.json` 读取 + Windows Credential Manager (`CredReadW`) 回退、
-    /// 60 秒自动节流、401/403/网络异常回退缓存逻辑。
+    /// 采集 ChatGPT 账号汇总；可传入预加载缓存以支持在并发刷新中避免重复读 SQLite。
     pub fn collect(
         &self,
         cache: &UsageCacheStore,
         force_refresh: bool,
         now_unix: f64,
     ) -> ProviderSnapshot {
-        let _ = (force_refresh, now_unix);
-        if let Ok(Some(mut cached)) = cache.load_snapshot(UsageSource::ChatGpt) {
-            cached.is_stale_cache = true;
-            cached.status_note = Some("ChatGPT 采集器骨架（展示本地缓存）".to_string());
-            return cached;
+        let cached = cache.load_snapshot(UsageSource::ChatGpt).ok().flatten();
+        let (snapshot, should_save) = self.fetch_with_cache(cached, force_refresh, now_unix);
+        if should_save {
+            let _ = cache.save_snapshot(&snapshot);
         }
-        ProviderSnapshot::empty(
-            UsageSource::ChatGpt,
-            Some("ChatGPT 采集器骨架待实现".to_string()),
-        )
+        snapshot
+    }
+
+    /// 无 DB 句柄的纯网络/节流采集函数，便于 `UsageService::refresh` 并发执行。
+    /// 返回 `(snapshot, should_persist_to_cache)`。
+    pub(crate) fn fetch_with_cache(
+        &self,
+        cached: Option<ProviderSnapshot>,
+        force_refresh: bool,
+        now_unix: f64,
+    ) -> (ProviderSnapshot, bool) {
+        if !force_refresh
+            && let Some(ref c) = cached
+            && now_unix - c.fetched_at_unix < MIN_AUTO_REFRESH_SECS
+        {
+            return (c.clone(), false);
+        }
+
+        let Some(creds) = self.load_credentials() else {
+            return (Self::fallback(cached, "未检测到 Codex 登录凭证"), false);
+        };
+
+        let agent = Self::build_http_agent();
+        let response = agent
+            .get(PROFILE_ENDPOINT)
+            .header("Authorization", &format!("Bearer {}", creds.access_token))
+            .header("ChatGPT-Account-ID", &creds.account_id)
+            .header("originator", "Codex Desktop")
+            .header("Accept", "application/json")
+            .call();
+
+        let mut resp = match response {
+            Ok(r) => r,
+            Err(_) => {
+                return (Self::fallback(cached, "无法连接 ChatGPT 用量服务"), false);
+            }
+        };
+
+        let status = resp.status().as_u16();
+        if status == 401 || status == 403 {
+            return (
+                Self::fallback(cached, "ChatGPT 登录凭证已过期，请打开 Codex 客户端刷新登录"),
+                false,
+            );
+        }
+        if !(200..=299).contains(&status) {
+            return (
+                Self::fallback(cached, &format!("接口请求失败（HTTP {status}）")),
+                false,
+            );
+        }
+
+        let Ok(body) = resp.body_mut().read_to_vec() else {
+            return (Self::fallback(cached, "网络响应读取失败"), false);
+        };
+
+        match Self::decode_profile_response(&body, now_unix) {
+            Ok(snapshot) => (snapshot, true),
+            Err(_) => (
+                Self::fallback(cached, "ChatGPT 接口返回字段格式发生变化"),
+                false,
+            ),
+        }
     }
 
     /// 将 `GET /backend-api/wham/profiles/me` 的 JSON 响应解码为统一 `ProviderSnapshot`。
@@ -146,12 +210,129 @@ impl ChatGptCollector {
         })
     }
 
-    /// TODO(win-m1): 仅在 `auth.json` 缺失时通过 Win32 `CredReadW` 瞬时读取 Codex 登录凭据。
-    #[cfg(windows)]
-    #[allow(dead_code)]
-    pub fn load_credentials_from_windows_keyring() -> Option<(String, String)> {
+    fn load_credentials(&self) -> Option<Credentials> {
+        if let Some(ref path) = self.auth_file_path
+            && let Ok(data) = fs::read(path)
+            && let Some(creds) = parse_credentials_json(&data)
+        {
+            return Some(creds);
+        }
+
+        #[cfg(windows)]
+        {
+            if let Some(creds) = load_credentials_from_windows_keyring() {
+                return Some(creds);
+            }
+        }
+
         None
     }
+
+    fn fallback(cached: Option<ProviderSnapshot>, reason: &str) -> ProviderSnapshot {
+        if let Some(mut snap) = cached {
+            snap.is_stale_cache = true;
+            snap.status_note = Some(format!("{reason}（当前展示本地缓存）"));
+            snap
+        } else {
+            ProviderSnapshot::empty(UsageSource::ChatGpt, Some(reason.to_string()))
+        }
+    }
+}
+
+fn parse_credentials_json(data: &[u8]) -> Option<Credentials> {
+    let auth: CodexAuthFile = serde_json::from_slice(data).ok()?;
+    let tokens = auth.tokens?;
+    let access_token = tokens.access_token?;
+    let account_id = tokens.account_id?;
+    if access_token.is_empty() || account_id.is_empty() {
+        return None;
+    }
+    Some(Credentials {
+        access_token,
+        account_id,
+    })
+}
+
+/// 当 Codex 使用 `cli_auth_credentials_store = "keyring" | "auto"` 时，
+/// 从 Windows 凭据管理器枚举 `"Codex Auth"` 条目并瞬时读入内存（不落盘、不打印）。
+#[cfg(windows)]
+fn load_credentials_from_windows_keyring() -> Option<Credentials> {
+    use windows::Win32::Security::Credentials::{CREDENTIALW, CredEnumerateW, CredFree};
+    use windows::core::w;
+
+    let mut count: u32 = 0;
+    let mut list_ptr: *mut *mut CREDENTIALW = std::ptr::null_mut();
+
+    unsafe {
+        if CredEnumerateW(w!("*Codex Auth*"), None, &mut count, &mut list_ptr).is_err() {
+            return None;
+        }
+        if list_ptr.is_null() || count == 0 {
+            if !list_ptr.is_null() {
+                CredFree(list_ptr.cast());
+            }
+            return None;
+        }
+
+        let slice = std::slice::from_raw_parts(list_ptr, count as usize);
+        let mut best: Option<(u64, Credentials)> = None;
+
+        for &cred_ptr in slice {
+            if cred_ptr.is_null() {
+                continue;
+            }
+            let cred = &*cred_ptr;
+            if cred.CredentialBlob.is_null() || cred.CredentialBlobSize == 0 {
+                continue;
+            }
+            let blob = std::slice::from_raw_parts(
+                cred.CredentialBlob,
+                cred.CredentialBlobSize as usize,
+            );
+            let parsed = parse_credentials_json(blob).or_else(|| {
+                // 部分版本的 keyring 以 UTF-16LE 存储 JSON 载荷
+                if blob.len() >= 2 && blob.len().is_multiple_of(2) {
+                    let units: Vec<u16> = blob
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&c| u16::from_le_bytes(c))
+                        .collect();
+                    let text = String::from_utf16(&units).ok()?;
+                    let trimmed = text.trim_end_matches('\0');
+                    parse_credentials_json(trimmed.as_bytes())
+                } else {
+                    None
+                }
+            });
+
+            if let Some(creds) = parsed {
+                let ft = cred.LastWritten;
+                let stamp = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+                let replace = best
+                    .as_ref()
+                    .map(|(prev_stamp, _)| stamp >= *prev_stamp)
+                    .unwrap_or(true);
+                if replace {
+                    best = Some((stamp, creds));
+                }
+            }
+        }
+
+        CredFree(list_ptr.cast());
+        best.map(|(_, creds)| creds)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CodexAuthFile {
+    tokens: Option<CodexTokens>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CodexTokens {
+    access_token: Option<String>,
+    account_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
