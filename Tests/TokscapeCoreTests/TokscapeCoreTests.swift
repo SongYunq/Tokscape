@@ -618,7 +618,7 @@ final class TokscapeCoreTests: XCTestCase {
         XCTAssertEqual(sqlite3_exec(db, setupSQL, nil, nil, nil), SQLITE_OK)
         sqlite3_close(db)
 
-        // Opening UsageCacheStore must bump user_version to 3 and invalidate metadata while preserving deleted rows.
+        // Opening UsageCacheStore must bump user_version to 4 and re-index live files while preserving deleted rows.
         let cache = UsageCacheStore(databaseURL: dbURL)
         let collector = CodexLocalCollector(codexHomeURL: tempRoot, timeZone: shanghaiTZ)
         let summary = await collector.collect(cache: cache)
@@ -630,7 +630,7 @@ final class TokscapeCoreTests: XCTestCase {
         var stmt: OpaquePointer?
         XCTAssertEqual(sqlite3_prepare_v2(checkDB, "PRAGMA user_version;", -1, &stmt, nil), SQLITE_OK)
         XCTAssertEqual(sqlite3_step(stmt), SQLITE_ROW)
-        XCTAssertEqual(sqlite3_column_int(stmt, 0), 3)
+        XCTAssertEqual(sqlite3_column_int(stmt, 0), 4)
         sqlite3_finalize(stmt)
         sqlite3_close(checkDB)
     }

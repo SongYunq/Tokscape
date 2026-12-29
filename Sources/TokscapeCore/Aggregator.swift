@@ -70,13 +70,13 @@ public enum Aggregator {
 
         for bucket in agy.dailyBuckets where bucket.tokens > 0 {
             var entry = byDate[bucket.date] ?? (0, 0)
-            entry.agy += bucket.tokens
+            entry.agy = UsageMath.add(entry.agy, bucket.tokens)
             byDate[bucket.date] = entry
         }
 
         for bucket in chatgpt.dailyBuckets where bucket.tokens > 0 {
             var entry = byDate[bucket.date] ?? (0, 0)
-            entry.gpt += bucket.tokens
+            entry.gpt = UsageMath.add(entry.gpt, bucket.tokens)
             byDate[bucket.date] = entry
         }
 
@@ -85,7 +85,7 @@ public enum Aggregator {
             .map { date, pair in
                 DailyBucket(
                     date: date,
-                    tokens: pair.agy + pair.gpt,
+                    tokens: UsageMath.add(pair.agy, pair.gpt),
                     agyTokens: pair.agy,
                     chatgptTokens: pair.gpt
                 )
@@ -106,9 +106,9 @@ public enum Aggregator {
             timeZone: timeZone
         )
 
-        let lifetime = agy.lifetimeTokens + chatgpt.lifetimeTokens
+        let lifetime = UsageMath.add(agy.lifetimeTokens, chatgpt.lifetimeTokens)
         let longestTurn = max(agy.longestRunningTurnSec, chatgpt.longestRunningTurnSec)
-        let totalThreads = agy.totalThreads + chatgpt.totalThreads
+        let totalThreads = Int(UsageMath.add(Int64(agy.totalThreads), Int64(chatgpt.totalThreads)))
 
         var notes: [String] = []
         if chatgpt.isStaleCache {
@@ -147,11 +147,11 @@ public enum Aggregator {
         for bucket in dailyBuckets where bucket.tokens > 0 {
             guard let weekStart = DateKeyHelper.weekStartDate(for: bucket.date) else { continue }
             var entry = weeklyMap[weekStart] ?? (0, 0)
-            entry.agy += bucket.agyTokens
-            entry.gpt += bucket.chatgptTokens
+            entry.agy = UsageMath.add(entry.agy, bucket.agyTokens)
+            entry.gpt = UsageMath.add(entry.gpt, bucket.chatgptTokens)
             // Safety fallback for buckets with total tokens but unset split fields
             if bucket.agyTokens == 0 && bucket.chatgptTokens == 0 && bucket.tokens > 0 {
-                entry.agy += bucket.tokens
+                entry.agy = UsageMath.add(entry.agy, bucket.tokens)
             }
             weeklyMap[weekStart] = entry
         }
@@ -160,7 +160,7 @@ public enum Aggregator {
             .map { startDate, pair in
                 WeeklyBucket(
                     startDate: startDate,
-                    tokens: pair.agy + pair.gpt,
+                    tokens: UsageMath.add(pair.agy, pair.gpt),
                     agyTokens: pair.agy,
                     chatgptTokens: pair.gpt
                 )
@@ -174,9 +174,9 @@ public enum Aggregator {
         return dailyBuckets
             .sorted { $0.date < $1.date }
             .map { bucket in
-                runningTotal += bucket.tokens
-                runningAgy += bucket.agyTokens
-                runningGPT += bucket.chatgptTokens
+                runningTotal = UsageMath.add(runningTotal, bucket.tokens)
+                runningAgy = UsageMath.add(runningAgy, bucket.agyTokens)
+                runningGPT = UsageMath.add(runningGPT, bucket.chatgptTokens)
                 return DailyBucket(
                     date: bucket.date,
                     tokens: runningTotal,

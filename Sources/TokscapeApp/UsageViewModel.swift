@@ -76,6 +76,7 @@ final class UsageViewModel {
     func onAppear() {
         guard !hasBootstrapped else { return }
         hasBootstrapped = true
+        isRefreshing = true
 
         Task {
             if let cached = await service.loadCachedDashboard() {
@@ -96,6 +97,7 @@ final class UsageViewModel {
         guard !isRefreshing else { return }
         guard now.timeIntervalSince(lastManualRefreshAt) >= manualDebounceSeconds else { return }
         lastManualRefreshAt = now
+        isRefreshing = true
 
         Task {
             await performRefresh(forceRemote: true)
@@ -117,7 +119,6 @@ final class UsageViewModel {
     }
 
     private func performRefresh(forceRemote: Bool) async {
-        isRefreshing = true
         defer { isRefreshing = false }
 
         let next = await service.refresh(forceRemote: forceRemote)

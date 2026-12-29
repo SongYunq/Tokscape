@@ -33,12 +33,20 @@ public struct AGYCollector: Sendable {
         referenceDate: Date = Date()
     ) async -> ProviderSnapshot {
         let discovered = discoverTranscriptFiles()
-        let cachedEntries = await cache.loadAGYFileEntries()
+        let stored = await cache.checkedAGYFileEntries()
+        let cachedEntries = stored ?? [:]
 
         if discovered.isEmpty && cachedEntries.isEmpty {
             let note = "未在本地找到 Antigravity 会话日志"
-            let empty = ProviderSnapshot.empty(source: .agy, statusNote: note)
-            await cache.saveSnapshot(empty)
+            var empty = ProviderSnapshot.empty(source: .agy, statusNote: note)
+            if stored == nil {
+                empty = await cache.loadSnapshot(for: .agy) ?? empty
+                empty.statusNote = "Antigravity 账本读取失败"
+                empty.isStaleCache = true
+            } else if !(await cache.saveSnapshot(empty)) {
+                empty.statusNote = "Antigravity 缓存写入失败"
+                empty.isStaleCache = true
+            }
             return empty
         }
 
@@ -54,6 +62,7 @@ public struct AGYCollector: Sendable {
         var toParse: [DiscoveredFile] = []
         for file in discovered {
             if let hit = cachedEntries[file.convID],
+               hit.summary.eventCounts != nil,
                hit.mtimeMs == file.mtimeMs,
                hit.fileSize == file.fileSize {
                 continue
@@ -61,6 +70,8 @@ public struct AGYCollector: Sendable {
             toParse.append(file)
         }
 
+        var writeFailed = stored == nil
+        var unreadable = 0
         if !toParse.isEmpty {
             let tz = self.timeZone
             let maxConcurrency = max(2, ProcessInfo.processInfo.activeProcessorCount)
@@ -72,8 +83,11 @@ public struct AGYCollector: Sendable {
 
                 func enqueueNext() {
                     if let next = iterator.next() {
+                        let previous = cachedEntries[next.convID]?.summary
                         group.addTask {
-                            guard let summary = AGYTranscriptFastScanner.scan(url: next.url, timeZone: tz) else {
+                            guard let summary = AGYTranscriptFastScanner.scan(
+                                url: next.url, timeZone: tz, previous: previous
+                            ) else {
                                 return nil
                             }
                             return AGYCacheEntry(
@@ -93,28 +107,17 @@ public struct AGYCollector: Sendable {
 
                 for await entry in group {
                     if let entry {
-                        if let existing = cachedEntries[entry.convID],
-                           entry.summary.totalTokens < existing.summary.totalTokens {
-                            // Keep high-watermark summary while advancing metadata to avoid re-scanning truncated files.
-                            toUpsert.append(AGYCacheEntry(
-                                convID: entry.convID,
-                                path: entry.path,
-                                mtimeMs: entry.mtimeMs,
-                                fileSize: entry.fileSize,
-                                summary: existing.summary
-                            ))
-                            summariesByID[entry.convID] = existing.summary
-                        } else {
-                            toUpsert.append(entry)
-                            summariesByID[entry.convID] = entry.summary
-                        }
+                        toUpsert.append(entry)
+                        summariesByID[entry.convID] = entry.summary
+                    } else {
+                        unreadable += 1
                     }
                     enqueueNext()
                 }
             }
 
-            if !toUpsert.isEmpty {
-                await cache.upsertAGYFileEntries(toUpsert)
+            if !writeFailed, !toUpsert.isEmpty {
+                writeFailed = !(await cache.upsertAGYFileEntries(toUpsert))
             }
         }
 
@@ -126,22 +129,22 @@ public struct AGYCollector: Sendable {
         var longestTurnSec = 0
 
         for summary in summariesByID.values {
-            totalInput += summary.inputTokens
-            totalCacheRead += summary.cacheReadTokens
-            totalOutput += summary.outputTokens
+            totalInput = UsageMath.add(totalInput, summary.inputTokens)
+            totalCacheRead = UsageMath.add(totalCacheRead, summary.cacheReadTokens)
+            totalOutput = UsageMath.add(totalOutput, summary.outputTokens)
             if summary.longestTurnSec > longestTurnSec {
                 longestTurnSec = summary.longestTurnSec
             }
             for (day, tokens) in summary.dailyTokens {
-                dailyMap[day, default: 0] += tokens
+                dailyMap[day] = UsageMath.add(dailyMap[day] ?? 0, tokens)
             }
             for (model, acc) in summary.models {
                 var target = modelsMap[model] ?? AGYModelAccumulator()
-                target.tokens += acc.tokens
-                target.inputTokens += acc.inputTokens
-                target.cacheReadTokens += acc.cacheReadTokens
-                target.outputTokens += acc.outputTokens
-                target.steps += acc.steps
+                target.tokens = UsageMath.add(target.tokens, acc.tokens)
+                target.inputTokens = UsageMath.add(target.inputTokens, acc.inputTokens)
+                target.cacheReadTokens = UsageMath.add(target.cacheReadTokens, acc.cacheReadTokens)
+                target.outputTokens = UsageMath.add(target.outputTokens, acc.outputTokens)
+                target.steps = Int(UsageMath.add(Int64(target.steps), Int64(acc.steps)))
                 modelsMap[model] = target
             }
         }
@@ -163,7 +166,11 @@ public struct AGYCollector: Sendable {
             }
 
         let statusNote: String?
-        if !toParse.isEmpty && retainedCount > 0 {
+        if writeFailed {
+            statusNote = "Antigravity 账本写入失败，本次用量尚未保存"
+        } else if unreadable > 0 {
+            statusNote = "有 \(unreadable) 个 Antigravity 会话暂时无法读取，已保留原有记录"
+        } else if !toParse.isEmpty && retainedCount > 0 {
             statusNote = "已增量更新 \(toParse.count) 个会话 · 账本保留 \(retainedCount) 个已删会话"
         } else if !toParse.isEmpty {
             statusNote = "已增量更新 \(toParse.count) 个会话"
@@ -173,8 +180,8 @@ public struct AGYCollector: Sendable {
             statusNote = nil
         }
 
-        let lifetimeTokens = totalInput + totalCacheRead + totalOutput
-        let snapshot = Aggregator.buildSingleSourceSnapshot(
+        let lifetimeTokens = UsageMath.add(UsageMath.add(totalInput, totalCacheRead), totalOutput)
+        var snapshot = Aggregator.buildSingleSourceSnapshot(
             source: .agy,
             lifetimeTokens: lifetimeTokens,
             dailyMap: dailyMap,
@@ -190,7 +197,12 @@ public struct AGYCollector: Sendable {
             statusNote: statusNote
         )
 
-        await cache.saveSnapshot(snapshot)
+        snapshot.isStaleCache = writeFailed || unreadable > 0
+        // Do not persist a newer display snapshot if its underlying ledger failed.
+        if !writeFailed, !(await cache.saveSnapshot(snapshot)) {
+            snapshot.isStaleCache = true
+            snapshot.statusNote = "Antigravity 缓存写入失败"
+        }
         return snapshot
     }
 

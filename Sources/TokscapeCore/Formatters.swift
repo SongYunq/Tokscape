@@ -3,7 +3,7 @@ import Foundation
 public enum UsageFormatters {
     public static func formatCompactTokens(_ value: Int64) -> String {
         let negative = value < 0
-        let absValue = negative ? -value : value
+        let absValue = value.magnitude
         let prefix = negative ? "-" : ""
 
         if absValue >= 100_000_000 {
@@ -17,13 +17,13 @@ public enum UsageFormatters {
             }
             return "\(prefix)\(formatOneDecimal(scaled))万"
         } else {
-            return "\(prefix)\(formatExactTokens(absValue))"
+            return formatExactTokens(value)
         }
     }
 
     public static func formatExactTokens(_ value: Int64) -> String {
         let negative = value < 0
-        let digits = Array(String(negative ? -value : value))
+        let digits = Array(String(value.magnitude))
         var out: [Character] = []
         out.reserveCapacity(digits.count + digits.count / 3 + (negative ? 1 : 0))
         if negative { out.append("-") }
@@ -66,7 +66,8 @@ public enum UsageFormatters {
     }
 
     public static func formatRelativeTime(_ date: Date, now: Date = Date()) -> String {
-        let diff = Int(max(0, now.timeIntervalSince(date)))
+        let seconds = max(0, now.timeIntervalSince(date))
+        let diff = Int(exactly: seconds.rounded(.towardZero)) ?? Int.max
         if diff < 10 {
             return "刚刚"
         } else if diff < 60 {

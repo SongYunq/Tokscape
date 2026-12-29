@@ -24,10 +24,11 @@ struct BreakdownBarView: View {
     }
 
     private var combinedContent: some View {
-        let total = max(1, dashboard.combined.lifetimeTokens)
-        let hasData = dashboard.combined.lifetimeTokens > 0
-        let agyRatio = hasData ? Double(dashboard.agy.lifetimeTokens) / Double(total) : 0.0
-        let gptRatio = hasData ? Double(dashboard.chatgpt.lifetimeTokens) / Double(total) : 0.0
+        let agyTokens = Double(max(0, dashboard.agy.lifetimeTokens))
+        let gptTokens = Double(max(0, dashboard.chatgpt.lifetimeTokens))
+        let total = max(1, agyTokens + gptTokens)
+        let agyRatio = agyTokens / total
+        let gptRatio = gptTokens / total
 
         return HStack(spacing: 20) {
             // Dual-source share bar
@@ -79,8 +80,9 @@ struct BreakdownBarView: View {
         let input = agy.inputTokens ?? 0
         let cache = agy.cacheReadTokens ?? 0
         let output = agy.outputTokens ?? 0
-        let sum = max(1, input + cache + output)
-        let cacheHitRate = (input + cache) > 0 ? Double(cache) / Double(input + cache) : 0
+        let totalInput = Double(input) + Double(cache)
+        let sum = max(1, totalInput + Double(output))
+        let cacheHitRate = totalInput > 0 ? Double(cache) / totalInput : 0
         let topThree = Array(agy.topModels.prefix(3))
 
         return HStack(spacing: 16) {
@@ -100,7 +102,7 @@ struct BreakdownBarView: View {
                             Text(UsageFormatters.friendlyModelName(item.model))
                                 .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(.primary)
-                            Text(UsageFormatters.formatPercentage(Double(item.tokens) / Double(sum)))
+                            Text(UsageFormatters.formatPercentage(Double(item.tokens) / sum))
                                 .font(.system(size: 10.5, weight: .regular))
                                 .monospacedDigit()
                                 .foregroundStyle(.secondary)

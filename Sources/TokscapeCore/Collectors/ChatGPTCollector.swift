@@ -43,64 +43,28 @@ public struct ChatGPTCollector: Sendable {
         forceRefresh: Bool,
         now: Date = Date()
     ) async -> ProviderSnapshot {
-        var existingLedger = await cache.loadChatGPTDailyLedger()
-        var existingMeta = await cache.loadChatGPTLedgerMeta()
-
-        // One-time seed migration from the raw UTC `chatgpt_remote` cache when upgrading.
-        if existingLedger.isEmpty, let legacyRemote = await cache.loadSnapshot(forKey: Self.remoteCacheKey) {
-            var legacyDaily: [String: Int64] = [:]
-            for bucket in legacyRemote.dailyBuckets where bucket.tokens > 0 {
-                legacyDaily[bucket.date, default: 0] += bucket.tokens
-            }
-            existingLedger = await cache.mergeChatGPTDailyLedger(remoteDaily: legacyDaily, localDailyUTC: [:])
-            existingMeta = await cache.mergeChatGPTLedgerMeta(
-                longestRunningTurnSec: legacyRemote.longestRunningTurnSec,
-                totalThreads: legacyRemote.totalThreads,
-                remoteSyncedAt: legacyRemote.isStaleCache ? nil : legacyRemote.fetchedAt,
-                statsAsOf: legacyRemote.statsAsOf
-            )
-        }
-
         async let localSummary = localCollector.collect(cache: cache)
-        async let remoteOutcome = fetchRemoteIfNeeded(
-            existingMeta: existingMeta,
-            forceRefresh: forceRefresh,
-            now: now
-        )
-
-        let local = await localSummary
-        let (remote, staleReason) = await remoteOutcome
-
-        var remoteDaily: [String: Int64] = [:]
-        if let remote {
-            for bucket in remote.dailyBuckets where bucket.tokens > 0 {
-                remoteDaily[bucket.date, default: 0] += bucket.tokens
-            }
-            await cache.saveSnapshot(remote, forKey: Self.remoteCacheKey)
+        let credentials = loadCredentials()
+        let key = UsageIdentity.account(credentials?.accountID)
+        let lastSync: Date?
+        if let key {
+            lastSync = await cache.lastSync(forAccount: key)
+        } else {
+            lastSync = nil
         }
-
-        let mergedLedger = await cache.mergeChatGPTDailyLedger(
-            remoteDaily: remoteDaily,
-            localDailyUTC: local.dailyTokensUTC,
-            thirdPartyDailyUTC: local.thirdPartyDailyTokensUTC
+        let (remote, staleReason) = await fetchRemoteIfNeeded(
+            credentials: credentials, lastSync: lastSync, forceRefresh: forceRefresh, now: now
         )
-        let mergedMeta = await cache.mergeChatGPTLedgerMeta(
-            longestRunningTurnSec: remote?.longestRunningTurnSec ?? 0,
-            totalThreads: max(remote?.totalThreads ?? 0, local.sessionCount),
-            remoteSyncedAt: remote?.fetchedAt,
-            statsAsOf: remote?.statsAsOf
-        )
-
-        let snapshot = Self.buildSnapshotFromLedger(
-            ledger: mergedLedger,
-            meta: mergedMeta,
-            local: local,
-            staleReason: staleReason,
-            now: now,
-            timeZone: timeZone
-        )
-        await cache.saveSnapshot(snapshot)
-        return snapshot
+        let local = await localSummary
+        if let snapshot = await cache.reconcileUsage(
+            local: local, accountKey: key, remote: remote, staleReason: staleReason, now: now, timeZone: timeZone
+        ) {
+            return snapshot
+        }
+        var cached = await cache.loadSnapshot(for: .chatgpt) ?? .empty(source: .chatgpt)
+        cached.statusNote = "本地账本读写失败，未完成对账，请稍后刷新"
+        cached.isStaleCache = true
+        return cached
     }
 
     // MARK: - Local SQLite Ledger Projection (Public & Testable)
@@ -117,13 +81,6 @@ public struct ChatGPTCollector: Sendable {
         now: Date = Date(),
         timeZone: TimeZone = .current
     ) -> ProviderSnapshot {
-        guard !ledger.isEmpty else {
-            return ProviderSnapshot.empty(
-                source: .chatgpt,
-                statusNote: staleReason ?? "未检测到本地 Codex 日志或 ChatGPT 登录凭证"
-            )
-        }
-
         var effectiveMap: [String: Int64] = [:]
         effectiveMap.reserveCapacity(ledger.count)
         var localAheadOfRemote: Int64 = 0
@@ -134,17 +91,21 @@ public struct ChatGPTCollector: Sendable {
             if effective > 0 {
                 effectiveMap[date] = effective
             }
-            if row.localTokens > row.remoteTokens {
-                localAheadOfRemote += (row.localTokens - row.remoteTokens)
+            let official = max(row.localTokens, row.reconciledTokens)
+            if official > row.remoteTokens {
+                localAheadOfRemote = UsageMath.add(localAheadOfRemote, official - row.remoteTokens)
             }
-            thirdPartyTotal += row.thirdPartyTokens
+            thirdPartyTotal = UsageMath.add(thirdPartyTotal, row.thirdPartyTokens)
         }
 
         guard !effectiveMap.isEmpty else {
-            return ProviderSnapshot.empty(
+            var empty = ProviderSnapshot.empty(
                 source: .chatgpt,
                 statusNote: staleReason ?? "未检测到本地 Codex 日志或 ChatGPT 登录凭证"
             )
+            empty.isStaleCache = staleReason != nil
+            empty.totalThreads = max(meta.totalThreads, local.sessionCount)
+            return empty
         }
 
         // Conserve and shift cross-day local usage from UTC day to local day.
@@ -166,7 +127,7 @@ public struct ChatGPTCollector: Sendable {
                 } else {
                     displayedMap.removeValue(forKey: utcDay)
                 }
-                displayedMap[localDay, default: 0] += spill
+                displayedMap[localDay] = UsageMath.add(displayedMap[localDay] ?? 0, spill)
             }
         }
 
@@ -175,7 +136,7 @@ public struct ChatGPTCollector: Sendable {
             .sorted { $0.key < $1.key }
             .map { DailyBucket(date: $0.key, tokens: $0.value, agyTokens: 0, chatgptTokens: $0.value) }
 
-        let lifetimeTokens = dailyBuckets.reduce(Int64(0)) { $0 + $1.tokens }
+        let lifetimeTokens = dailyBuckets.reduce(Int64(0)) { UsageMath.add($0, $1.tokens) }
         let peakDailyTokens = dailyBuckets.map(\.tokens).max() ?? 0
         let weeklyBuckets = Aggregator.computeWeeklyBuckets(from: dailyBuckets)
         let cumulativeBuckets = Aggregator.computeCumulativeBuckets(from: dailyBuckets)
@@ -192,20 +153,20 @@ public struct ChatGPTCollector: Sendable {
         if let staleReason {
             statusNote = "\(staleReason)（当前展示本地账本）"
             isStale = true
+        } else if meta.lastRemoteSyncAt == nil {
+            statusNote = "本地账本（仅本机 Codex 日志）"
+            isStale = false
         } else if localAheadOfRemote > 0 && thirdPartyTotal > 0 {
             statusNote = "本地账本 · 官网已核实（本地领先 +\(UsageFormatters.formatCompactTokens(localAheadOfRemote)) · 含第三方 API \(UsageFormatters.formatCompactTokens(thirdPartyTotal))）"
             isStale = false
         } else if localAheadOfRemote > 0 {
             statusNote = "本地账本 · 官网已核实（本地实时领先 +\(UsageFormatters.formatCompactTokens(localAheadOfRemote))）"
             isStale = false
-        } else if thirdPartyTotal > 0 && meta.lastRemoteSyncAt != nil {
+        } else if thirdPartyTotal > 0 {
             statusNote = "本地账本 · 已与官网对账（含第三方 API +\(UsageFormatters.formatCompactTokens(thirdPartyTotal))）"
             isStale = false
-        } else if meta.lastRemoteSyncAt != nil {
-            statusNote = "本地账本 · 已与官网对账一致"
-            isStale = false
         } else {
-            statusNote = "本地账本（仅本机 Codex 日志）"
+            statusNote = "本地账本 · 已与官网对账"
             isStale = false
         }
 
@@ -236,6 +197,13 @@ public struct ChatGPTCollector: Sendable {
     public static func decodeProfileResponse(data: Data, fetchedAt: Date = Date()) throws -> ProviderSnapshot {
         let payload = try JSONDecoder().decode(WhamProfileResponse.self, from: data)
         let stats = payload.stats
+        for bucket in stats.dailyUsageBuckets ?? [] {
+            guard UsageMath.isValidCount(bucket.tokens),
+                  let day = DateKeyHelper.dayNumber(fromDateString: bucket.startDate),
+                  bucket.startDate == DateKeyHelper.dateString(fromDayNumber: day) else {
+                throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Invalid daily usage"))
+            }
+        }
 
         let dailyBuckets = (stats.dailyUsageBuckets ?? [])
             .map { DailyBucket(date: $0.startDate, tokens: $0.tokens, agyTokens: 0, chatgptTokens: $0.tokens) }
@@ -253,13 +221,13 @@ public struct ChatGPTCollector: Sendable {
         } else {
             var running: Int64 = 0
             cumulativeBuckets = dailyBuckets.map { bucket in
-                running += bucket.tokens
+                running = UsageMath.add(running, bucket.tokens)
                 return DailyBucket(date: bucket.date, tokens: running, agyTokens: 0, chatgptTokens: running)
             }
         }
 
         let computedPeak = dailyBuckets.map(\.tokens).max() ?? 0
-        let lifetime = stats.lifetimeTokens ?? cumulativeBuckets.last?.tokens ?? dailyBuckets.reduce(0) { $0 + $1.tokens }
+        let lifetime = stats.lifetimeTokens ?? cumulativeBuckets.last?.tokens ?? dailyBuckets.reduce(0) { UsageMath.add($0, $1.tokens) }
 
         return ProviderSnapshot(
             source: .chatgpt,
@@ -268,7 +236,7 @@ public struct ChatGPTCollector: Sendable {
             longestRunningTurnSec: stats.longestRunningTurnSec ?? 0,
             longestStreakDays: stats.longestStreakDays ?? 0,
             currentStreakDays: stats.currentStreakDays ?? 0,
-            totalThreads: stats.totalThreads ?? 0,
+            totalThreads: UsageMath.isValidCount(Int64(stats.totalThreads ?? 0)) ? stats.totalThreads ?? 0 : 0,
             dailyBuckets: dailyBuckets,
             weeklyBuckets: weeklyBuckets,
             cumulativeBuckets: cumulativeBuckets,
@@ -286,17 +254,19 @@ public struct ChatGPTCollector: Sendable {
     // MARK: - Private Remote Fetch
 
     private func fetchRemoteIfNeeded(
-        existingMeta: ChatGPTLedgerMeta,
+        credentials: Credentials?,
+        lastSync: Date?,
         forceRefresh: Bool,
         now: Date
     ) async -> (ProviderSnapshot?, String?) {
         if !forceRefresh,
-           let lastSync = existingMeta.lastRemoteSyncAt,
+           let lastSync,
+           now >= lastSync,
            now.timeIntervalSince(lastSync) < Self.minimumAutoRefreshInterval {
             return (nil, nil)
         }
 
-        guard let credentials = loadCredentials() else {
+        guard let credentials else {
             return (nil, "未检测到 ~/.codex/auth.json 登录凭证")
         }
 
@@ -323,6 +293,9 @@ public struct ChatGPTCollector: Sendable {
             }
 
             let snapshot = try Self.decodeProfileResponse(data: data, fetchedAt: now)
+            if snapshot.dailyBuckets.isEmpty && snapshot.lifetimeTokens > 0 {
+                return (nil, "官网未返回每日用量")
+            }
             return (snapshot, nil)
         } catch is DecodingError {
             return (nil, "ChatGPT 接口返回字段格式发生变化")
